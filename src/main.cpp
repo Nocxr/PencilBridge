@@ -896,7 +896,9 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
 {
     dibOut = nullptr;
     WicScope wic;
-    if (!png || pngSize == 0 || pngSize > 32u * 1024u * 1024u || !wic.factory)
+    constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
+    if (!png || pngSize < sizeof(signature) || pngSize > 32u * 1024u * 1024u ||
+        std::memcmp(png, signature, sizeof(signature)) != 0 || !wic.factory)
     {
         return false;
     }
@@ -1410,6 +1412,11 @@ bool MapPenToTarget(
 
     const HWND selectedTarget = gTargetWindow.load();
 
+    if (gPenDown && (!selectedTarget || !IsWindow(selectedTarget) || !IsWindowVisible(selectedTarget)))
+    {
+        ReleaseActiveInputState();
+        return false;
+    }
     if (event.phase == 'd' ||
         !gPenDown ||
         !gPenTargetGeometry.valid ||
@@ -1468,7 +1475,7 @@ bool ParseInputEvent(const std::string& message, InputEvent& event)
     }
 
     if (partIndex != parts.size() ||
-        start < view.size() && view.find(',', start) != std::string_view::npos ||
+        parts[7].data() + parts[7].size() != view.data() + view.size() ||
         parts[0].size() != 1 ||
         parts[1].size() != 1)
     {
@@ -1477,6 +1484,9 @@ bool ParseInputEvent(const std::string& message, InputEvent& event)
 
     event.device = parts[0][0];
     event.phase = parts[1][0];
+    if (event.device != 'p' && event.device != 't' && event.device != 'g') return false;
+    if (event.phase != 'd' && event.phase != 'm' && event.phase != 'u' && event.phase != 'c' &&
+        !(event.device == 'p' && (event.phase == 'h' || event.phase == 'l'))) return false;
 
     if (!ParseDouble(parts[2], event.x) ||
         !ParseDouble(parts[3], event.y) ||
@@ -2199,6 +2209,7 @@ void DrawWhiteboardInput(const InputEvent& event)
     std::lock_guard lock(gWhiteboardMutex);
     if (gWhiteboardSegments.size() >= kMaxWhiteboardSegments)
     {
+        if (event.phase == 'd') PostStatus(L"Whiteboard history is full; clip or clear the ink.");
         gWhiteboardStrokeActive = false;
         return;
     }
@@ -2367,10 +2378,13 @@ void WebSocketLoop(SOCKET socket)
 {
     {
         std::lock_guard lock(gSessionMutex);
-        const SOCKET previous = gWebSocketClient.exchange(socket);
-        ++gSessionGeneration;
-        if (previous != INVALID_SOCKET && previous != socket)
-            shutdown(previous, SD_BOTH);
+        const SOCKET previous = gWebSocketClient.load();
+        if (previous != INVALID_SOCKET && previous != socket) shutdown(previous, SD_BOTH);
+        {
+            std::lock_guard sendLock(gWebSocketSendMutex);
+            ++gSessionGeneration;
+            gWebSocketClient.store(socket);
+        }
         ReleaseActiveInputState();
     }
     PostStatus(L"Browser connected. Input is live.");
@@ -2459,8 +2473,11 @@ void WebSocketLoop(SOCKET socket)
         std::lock_guard lock(gSessionMutex);
         if (gWebSocketClient.load() == socket)
         {
-            gWebSocketClient.store(INVALID_SOCKET);
-            ++gSessionGeneration;
+            {
+                std::lock_guard sendLock(gWebSocketSendMutex);
+                ++gSessionGeneration;
+                gWebSocketClient.store(INVALID_SOCKET);
+            }
             ReleaseActiveInputState();
             PostStatus(L"Client disconnected. Waiting for browser...");
         }
@@ -2607,6 +2624,13 @@ void ServerMain()
         return;
     }
     gListenSocket.store(listener);
+    if (!gRunning.load())
+    {
+        const SOCKET current = gListenSocket.exchange(INVALID_SOCKET);
+        if (current != INVALID_SOCKET) closesocket(current);
+        WSACleanup();
+        return;
+    }
     const std::string ip = GetLocalIPv4();
     PostStatus(L"Ready: http://" + std::wstring(ip.begin(), ip.end()) + L":8765 (trusted LAN only)");
     struct ClientWorker
@@ -2661,103 +2685,162 @@ void ServerMain()
     WSACleanup();
 }
 
-LRESULT CALLBACK WhiteboardProc(
-    HWND hwnd,
-    UINT message,
-    WPARAM,
-    LPARAM)
+void DrawWhiteboardSegment(HDC dc, const WhiteboardSegment& segment, int width, int height)
+{
+    const int x1 = static_cast<int>(std::lround(segment.x1 * (width - 1)));
+    const int y1 = static_cast<int>(std::lround(segment.y1 * (height - 1)));
+    const int x2 = static_cast<int>(std::lround(segment.x2 * (width - 1)));
+    const int y2 = static_cast<int>(std::lround(segment.y2 * (height - 1)));
+    HPEN pen = CreatePen(PS_SOLID, segment.width, segment.color);
+    if (!pen) return;
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    if (x1 == x2 && y1 == y2)
+    {
+        HBRUSH brush = CreateSolidBrush(segment.color);
+        if (brush)
+        {
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            Ellipse(dc, x1 - segment.width / 2, y1 - segment.width / 2,
+                x1 + segment.width / 2 + 1, y1 + segment.width / 2 + 1);
+            SelectObject(dc, oldBrush);
+            DeleteObject(brush);
+        }
+    }
+    else
+    {
+        MoveToEx(dc, x1, y1, nullptr);
+        LineTo(dc, x2, y2);
+    }
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+struct WhiteboardSurface
+{
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ original = nullptr;
+    int width = 0, height = 0;
+    size_t drawn = 0, generation = 0;
+
+    void Reset()
+    {
+        if (dc && original) SelectObject(dc, original);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        dc = nullptr; bitmap = nullptr; original = nullptr;
+        width = height = 0;
+        drawn = 0;
+    }
+
+    bool Ensure(HDC reference, int w, int h)
+    {
+        if (dc && width == w && height == h) return true;
+        Reset();
+        dc = CreateCompatibleDC(reference);
+        bitmap = CreateCompatibleBitmap(reference, w, h);
+        if (!dc || !bitmap)
+        {
+            Reset();
+            return false;
+        }
+        original = SelectObject(dc, bitmap);
+        if (!original || original == HGDI_ERROR)
+        {
+            original = nullptr;
+            Reset();
+            return false;
+        }
+        width = w; height = h;
+        Clear();
+        return true;
+    }
+
+    void Clear()
+    {
+        RECT rect{0, 0, width, height};
+        HBRUSH background = CreateSolidBrush(RGB(1, 2, 3));
+        if (background)
+        {
+            FillRect(dc, &rect, background);
+            DeleteObject(background);
+        }
+        drawn = 0;
+    }
+
+    bool Dirty()
+    {
+        std::lock_guard lock(gWhiteboardMutex);
+        return !dc || generation != gWhiteboardClearGeneration || drawn != gWhiteboardSegments.size();
+    }
+
+    void Update()
+    {
+        std::vector<WhiteboardSegment> pending;
+        bool clear = false;
+        {
+            std::lock_guard lock(gWhiteboardMutex);
+            if (generation != gWhiteboardClearGeneration || drawn > gWhiteboardSegments.size())
+            {
+                generation = gWhiteboardClearGeneration;
+                drawn = 0;
+                clear = true;
+            }
+            pending.assign(gWhiteboardSegments.begin() + static_cast<std::ptrdiff_t>(drawn),
+                gWhiteboardSegments.end());
+        }
+        if (clear) Clear();
+        for (const auto& segment : pending) DrawWhiteboardSegment(dc, segment, width, height);
+        drawn += pending.size();
+    }
+};
+
+WhiteboardSurface gInkSurface;
+
+LRESULT CALLBACK WhiteboardProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message)
     {
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-
-    case WM_ERASEBKGND:
-        return 1;
-
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_ERASEBKGND: return 1;
     case WM_PAINT:
     {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(hwnd, &paint);
-
         RECT rect{};
         GetClientRect(hwnd, &rect);
-
-        const COLORREF keyColor = RGB(1, 2, 3);
-        HBRUSH background = CreateSolidBrush(keyColor);
-        FillRect(dc, &rect, background);
-        DeleteObject(background);
-
         const int width = std::max(1L, rect.right - rect.left);
         const int height = std::max(1L, rect.bottom - rect.top);
-
+        if (gInkSurface.Ensure(dc, width, height))
+        {
+            gInkSurface.Update();
+            BitBlt(dc, 0, 0, width, height, gInkSurface.dc, 0, 0, SRCCOPY);
+        }
+        else
+        {
+            HBRUSH background = CreateSolidBrush(RGB(1, 2, 3));
+            if (background) { FillRect(dc, &rect, background); DeleteObject(background); }
+        }
         HPEN modePen = CreatePen(PS_SOLID, 2, RGB(255, 65, 180));
-        HGDIOBJ oldModePen = SelectObject(dc, modePen);
-        HGDIOBJ oldModeBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        HGDIOBJ oldPen = SelectObject(dc, modePen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
         Rectangle(dc, 1, 1, std::max(2L, rect.right - 1), std::max(2L, rect.bottom - 1));
-        SelectObject(dc, oldModeBrush);
-        SelectObject(dc, oldModePen);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
         DeleteObject(modePen);
-
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 65, 180));
         TextOutW(dc, 10, 8, L"WHITEBOARD", 10);
-
-        std::lock_guard lock(gWhiteboardMutex);
-        for (const WhiteboardSegment& segment : gWhiteboardSegments)
-        {
-            HPEN pen = CreatePen(
-                PS_SOLID,
-                segment.width,
-                segment.color);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-
-            const int x1 =
-                static_cast<int>(std::lround(
-                    segment.x1 * static_cast<double>(width - 1)));
-            const int y1 =
-                static_cast<int>(std::lround(
-                    segment.y1 * static_cast<double>(height - 1)));
-            const int x2 =
-                static_cast<int>(std::lround(
-                    segment.x2 * static_cast<double>(width - 1)));
-            const int y2 =
-                static_cast<int>(std::lround(
-                    segment.y2 * static_cast<double>(height - 1)));
-
-            if (x1 == x2 && y1 == y2)
-            {
-                HGDIOBJ oldBrush =
-                    SelectObject(dc, CreateSolidBrush(segment.color));
-                Ellipse(
-                    dc,
-                    x1 - segment.width / 2,
-                    y1 - segment.width / 2,
-                    x1 + segment.width / 2 + 1,
-                    y1 + segment.width / 2 + 1);
-                HGDIOBJ brush = SelectObject(dc, oldBrush);
-                DeleteObject(brush);
-            }
-            else
-            {
-                MoveToEx(dc, x1, y1, nullptr);
-                LineTo(dc, x2, y2);
-            }
-
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
-        }
-
         EndPaint(hwnd, &paint);
         return 0;
     }
     }
-
-    return DefWindowProcW(hwnd, message, 0, 0);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void DestroyWhiteboardOverlay()
 {
+    gInkSurface.Reset();
     if (gWhiteboardWindow)
     {
         HWND window = gWhiteboardWindow;
@@ -2820,6 +2903,9 @@ void UpdateWhiteboardOverlay()
             LWA_COLORKEY);
     }
 
+    RECT current{};
+    GetWindowRect(gWhiteboardWindow, &current);
+    if (IsWindowVisible(gWhiteboardWindow) && EqualRect(&current, &mapping)) return;
     SetWindowPos(
         gWhiteboardWindow,
         HWND_TOPMOST,
@@ -2926,52 +3012,12 @@ HBITMAP CaptureMappingBitmap(const RECT& mapping)
 
     if (copied)
     {
-        std::lock_guard lock(gWhiteboardMutex);
-        for (const WhiteboardSegment& segment : gWhiteboardSegments)
+        std::vector<WhiteboardSegment> segments;
         {
-            HPEN pen = CreatePen(
-                PS_SOLID,
-                segment.width,
-                segment.color);
-            HGDIOBJ oldPen = SelectObject(memoryDc, pen);
-
-            const int x1 =
-                static_cast<int>(std::lround(
-                    segment.x1 * static_cast<double>(width - 1)));
-            const int y1 =
-                static_cast<int>(std::lround(
-                    segment.y1 * static_cast<double>(height - 1)));
-            const int x2 =
-                static_cast<int>(std::lround(
-                    segment.x2 * static_cast<double>(width - 1)));
-            const int y2 =
-                static_cast<int>(std::lround(
-                    segment.y2 * static_cast<double>(height - 1)));
-
-            if (x1 == x2 && y1 == y2)
-            {
-                HGDIOBJ oldBrush =
-                    SelectObject(
-                        memoryDc,
-                        CreateSolidBrush(segment.color));
-                Ellipse(
-                    memoryDc,
-                    x1 - segment.width / 2,
-                    y1 - segment.width / 2,
-                    x1 + segment.width / 2 + 1,
-                    y1 + segment.width / 2 + 1);
-                HGDIOBJ brush = SelectObject(memoryDc, oldBrush);
-                DeleteObject(brush);
-            }
-            else
-            {
-                MoveToEx(memoryDc, x1, y1, nullptr);
-                LineTo(memoryDc, x2, y2);
-            }
-
-            SelectObject(memoryDc, oldPen);
-            DeleteObject(pen);
+            std::lock_guard lock(gWhiteboardMutex);
+            segments = gWhiteboardSegments;
         }
+        for (const auto& segment : segments) DrawWhiteboardSegment(memoryDc, segment, width, height);
     }
 
     SelectObject(memoryDc, oldBitmap);
@@ -3911,7 +3957,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         if (wParam == ID_WHITEBOARD_TIMER)
         {
-            if (gWhiteboardWindow && gWhiteboardActive.load())
+            if (gWhiteboardWindow && IsWindowVisible(gWhiteboardWindow) && gWhiteboardActive.load() && gInkSurface.Dirty())
                 InvalidateRect(gWhiteboardWindow, nullptr, FALSE);
             return 0;
         }
@@ -3960,7 +4006,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         DestroyZoneSelector();
         DestroyZoneOutline();
         DestroyWhiteboardOverlay();
-        StopServer();
         PostQuitMessage(0);
         return 0;
     }
