@@ -1,20 +1,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-
-Get-Process PencilBridge -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 150
-
-& (Join-Path $PSScriptRoot "Ensure-Https.ps1")
-
-$paths = @(
-    (Join-Path $PSScriptRoot "build\PencilBridge.exe"),
-    (Join-Path $PSScriptRoot "build\Release\PencilBridge.exe")
-)
-
-$exe = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (!$exe) {
-    throw "PencilBridge.exe not found. Run .\Build.ps1 first."
-}
-
-Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot
-Write-Host "Started: $exe"
+$paths = @("build\PencilBridge.exe", "build\Release\PencilBridge.exe", "build\Debug\PencilBridge.exe")
+$exe = $paths | Where-Object { Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) } | Select-Object -First 1
+if (!$exe) { throw "PencilBridge.exe not found. Run make or Build.ps1 first." }
+$helper = Join-Path $PSScriptRoot "scripts\Project-Commands.ps1"
+& $helper -Action Stop -Executable $exe -ExtraExecutables ($paths -join ';')
+& $helper -Action Run -Executable $exe
