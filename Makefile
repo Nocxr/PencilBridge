@@ -18,27 +18,25 @@ EXTRA_EXECUTABLES ?=
 TEST_COMMAND ?= $(CTEST) --test-dir "$(BUILD_DIR)" -C "$(CONFIG)" --output-on-failure --no-tests=error
 
 ifeq ($(OS),Windows_NT)
+ifneq ($(findstring Visual Studio,$(GENERATOR)),)
+EXE ?= $(BUILD_DIR)/$(CONFIG)/$(APP_NAME).exe
+else ifeq ($(GENERATOR),Ninja Multi-Config)
+EXE ?= $(BUILD_DIR)/$(CONFIG)/$(APP_NAME).exe
+else
 EXE ?= $(BUILD_DIR)/$(APP_NAME).exe
+endif
 HELPER := powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/Project-Commands.ps1"
 STOP_CMD = $(HELPER) -Action Stop -Executable "$(EXE)" -ExtraExecutables "$(EXTRA_EXECUTABLES)"
-RUN_CMD = $(HELPER) -Action Run -Executable "$(EXE)" -RunArguments '$(ARGS)'
+RUN_CMD = $(HELPER) -Action Run -Executable "$(EXE)" -RunArguments "$(ARGS)"
 CLEAN_CMD = $(HELPER) -Action Clean -BuildDir "$(BUILD_DIR)"
 INSTALL_CMD ?= $(HELPER) -Action Install -Executable "$(EXE)" -CommandName "$(COMMAND_NAME)" -ProjectName "$(PROJECT_NAME)"
 UNINSTALL_CMD ?= $(HELPER) -Action Uninstall -CommandName "$(COMMAND_NAME)"
 else
-UNAME_S := $(shell uname -s)
-EXE ?= $(BUILD_DIR)/$(APP_NAME)
-STOP_CMD = sh scripts/project-commands.sh stop "$(EXE)"
-RUN_CMD = "$(EXE)" $(ARGS)
-ifeq ($(UNAME_S),Darwin)
-ifneq ($(MAC_APP),)
-EXE := $(BUILD_DIR)/$(MAC_APP).app/Contents/MacOS/$(APP_NAME)
-RUN_CMD = open "$(BUILD_DIR)/$(MAC_APP).app" --args $(ARGS)
-endif
-endif
-CLEAN_CMD = sh scripts/project-commands.sh clean "$(BUILD_DIR)"
-INSTALL_CMD ?= sh scripts/project-commands.sh install "$(EXE)" "$(COMMAND_NAME)"
-UNINSTALL_CMD ?= sh scripts/project-commands.sh uninstall "$(EXE)" "$(COMMAND_NAME)"
+STOP_CMD = $(CMAKE) -E false
+RUN_CMD = $(CMAKE) -E false
+CLEAN_CMD = $(CMAKE) -E false
+INSTALL_CMD = $(CMAKE) -E false
+UNINSTALL_CMD = $(CMAKE) -E false
 endif
 
 .PHONY: all help configure build run stop kill clean rebuild debug release test install uninstall
@@ -56,40 +54,15 @@ help:
 	@echo "  make install        Build and register a command pointing to this checkout"
 	@echo "  make uninstall      Remove the registered command"
 	@echo "  Overrides: CONFIG BUILD_DIR GENERATOR ARGS CMAKE_ARGS BUILD_ARGS"
-	@echo "  Project targets: $(EXTRA_HELP)"
+	@echo "  Windows host only; HTTPS setup runs automatically on launch."
 
-ifeq ($(BACKEND),legacy)
 configure:
-	@echo "$(PROJECT_NAME) uses its existing compiler backend; no separate configure step."
-	$(CMAKE) -DCONFIG="$(CONFIG)" -DBUILD_DIR="$(BUILD_DIR)" -P scripts/Configure-UPH.cmake
-
-build: stop configure
-	$(MAKE) -f Makefile.backend all $(BUILD_ARGS)
-
-test: build
-	@echo "No automated test runner is configured for $(PROJECT_NAME)."
+ifneq ($(OS),Windows_NT)
+	@echo PencilBridge host requires Windows.
 	@$(CMAKE) -E false
-
-install: build
-	$(INSTALL_CMD)
-ifeq ($(OS),Windows_NT)
-	$(HELPER) -Action Install -Executable "$(BUILD_DIR)/uph.exe" -CommandName "uph" -ProjectName "$(PROJECT_NAME)"
-	$(HELPER) -Action Install -Executable "$(BUILD_DIR)/uph-index-service.exe" -CommandName "uph-index-service" -ProjectName "$(PROJECT_NAME)"
 else
-	sh scripts/project-commands.sh install "$(BUILD_DIR)/uph" uph
-endif
-
-uninstall:
-	$(UNINSTALL_CMD)
-ifeq ($(OS),Windows_NT)
-	$(HELPER) -Action Uninstall -CommandName uph
-	$(HELPER) -Action Uninstall -CommandName uph-index-service
-else
-	sh scripts/project-commands.sh uninstall "$(BUILD_DIR)/uph" uph
-endif
-else
-configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -G "$(GENERATOR)" -DCMAKE_BUILD_TYPE="$(CONFIG)" $(CMAKE_ARGS)
+endif
 
 build: stop configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(CONFIG)" --parallel $(BUILD_ARGS)
@@ -102,7 +75,6 @@ install: build
 
 uninstall:
 	$(UNINSTALL_CMD)
-endif
 
 run: build
 	$(RUN_CMD)

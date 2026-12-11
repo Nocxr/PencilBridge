@@ -45,7 +45,7 @@ if (!$root) {
         KeyAlgorithm = "RSA"
         KeyLength = 2048
         HashAlgorithm = "SHA256"
-        KeyExportPolicy = "Exportable"
+        KeyExportPolicy = "NonExportable"
         KeyUsage = @("CertSign", "CRLSign", "DigitalSignature")
         NotAfter = $now.AddYears(10)
         TextExtension = @(
@@ -64,28 +64,50 @@ if (!$trustedRoot) {
     Import-Certificate -FilePath $caCer -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
 }
 
-Get-ChildItem Cert:\CurrentUser\My |
-    Where-Object { $_.Subject -eq $serverSubject } |
-    Remove-Item -Force -ErrorAction SilentlyContinue
-
-Write-Host "Creating PencilBridge HTTPS certificate for $ip..."
-$serverArgs = @{
-    Type = "Custom"
-    Subject = $serverSubject
-    Signer = $root
-    CertStoreLocation = "Cert:\CurrentUser\My"
-    KeyAlgorithm = "RSA"
-    KeyLength = 2048
-    HashAlgorithm = "SHA256"
-    KeyExportPolicy = "Exportable"
-    KeyUsage = @("DigitalSignature", "KeyEncipherment")
-    NotAfter = $now.AddYears(2)
-    TextExtension = @(
-        "2.5.29.17={text}IPAddress=$ip&DNS=$env:COMPUTERNAME&DNS=localhost",
-        "2.5.29.37={text}1.3.6.1.5.5.7.3.1"
-    )
+$ipFile = Join-Path $tlsDir "server-ip.txt"
+$thumbFile = Join-Path $tlsDir "server-thumbprint.txt"
+$server = $null
+if ((Test-Path $ipFile) -and (Test-Path $thumbFile) -and
+    ((Get-Content $ipFile -Raw).Trim() -eq $ip)) {
+    $thumb = (Get-Content $thumbFile -Raw).Trim()
+    $candidate = Get-ChildItem Cert:\CurrentUser\My |
+        Where-Object { $_.Thumbprint -eq $thumb -and $_.Subject -eq $serverSubject -and
+            $_.Issuer -eq $root.Subject -and $_.HasPrivateKey -and $_.NotAfter -gt $now.AddDays(30) } |
+        Select-Object -First 1
+    if ($candidate) {
+        $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+        try {
+            $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+            if ($chain.Build($candidate) -and
+                $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint -eq $root.Thumbprint) {
+                $server = $candidate
+            }
+        } finally { $chain.Dispose() }
+    }
 }
-$server = New-SelfSignedCertificate @serverArgs
+if (!$server) {
+    Write-Host "Creating PencilBridge HTTPS certificate for $ip..."
+    $serverArgs = @{
+        Type = "Custom"
+        Subject = $serverSubject
+        Signer = $root
+        CertStoreLocation = "Cert:\CurrentUser\My"
+        KeyAlgorithm = "RSA"
+        KeyLength = 2048
+        HashAlgorithm = "SHA256"
+        KeyExportPolicy = "NonExportable"
+        KeyUsage = @("DigitalSignature", "KeyEncipherment")
+        NotAfter = $now.AddDays(365)
+        TextExtension = @(
+            "2.5.29.17={text}IPAddress=$ip&DNS=$env:COMPUTERNAME&DNS=localhost",
+            "2.5.29.37={text}1.3.6.1.5.5.7.3.1"
+        )
+    }
+    $server = New-SelfSignedCertificate @serverArgs
+}
+Get-ChildItem Cert:\CurrentUser\My |
+    Where-Object { $_.Subject -eq $serverSubject -and $_.Thumbprint -ne $server.Thumbprint } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 [IO.File]::WriteAllText((Join-Path $tlsDir "server-ip.txt"), $ip, [Text.UTF8Encoding]::new($false))
 [IO.File]::WriteAllText((Join-Path $tlsDir "server-thumbprint.txt"), $server.Thumbprint, [Text.UTF8Encoding]::new($false))

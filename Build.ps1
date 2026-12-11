@@ -13,9 +13,9 @@ $ErrorActionPreference = "Stop"
 
 Push-Location $PSScriptRoot
 try {
-    if ($Clean -and (Test-Path "build")) {
-        Remove-Item -Recurse -Force "build"
-    }
+    $helper = Join-Path $PSScriptRoot "scripts\Project-Commands.ps1"
+    & $helper -Action Stop -Executable "build\PencilBridge.exe" -ExtraExecutables "build\Release\PencilBridge.exe"
+    if ($Clean -and (Test-Path "build")) { & $helper -Action Clean -BuildDir "build" }
 
     if (Get-Command ninja -ErrorAction SilentlyContinue) {
         cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

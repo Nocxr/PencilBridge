@@ -13,3 +13,6 @@ CMakeUserPresets.json
 *.obj
 *.ilk
 *.exe
+
+Saved/
+build-*/
