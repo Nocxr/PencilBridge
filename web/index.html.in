@@ -1,0 +1,103 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111318">
+<title>PencilBridge</title>
+<style>
+@WEB_STYLE@
+</style>
+</head>
+<body>
+<header class="app-header">
+    <div class="primary-bar">
+        <div class="status" role="status" aria-live="polite">
+            <span id="dot" class="dot" aria-hidden="true"></span>
+            <span id="statusText">Connecting…</span>
+            <span id="statusLatency" aria-hidden="true"></span>
+        </div>
+        <div class="primary-actions">
+            <label class="toggle mode-toggle"><input id="whiteboardMode" type="checkbox"> Whiteboard</label>
+            <button id="settingsToggle" type="button" aria-expanded="false" aria-controls="settingsPanel">Settings</button>
+        </div>
+        <span class="markup-heading">Image markup</span>
+    </div>
+    <div class="finger-bar" role="group" aria-label="Finger input">
+        <span class="group-label">Finger</span>
+        <label class="toggle"><input id="fingerDraw" type="checkbox"> Draw</label>
+        <label class="toggle"><input id="fingerMouse" type="checkbox"> Mouse</label>
+        <span class="mode-hint" id="fingerHint">Gestures only</span>
+    </div>
+    <div id="whiteboardTools" class="whiteboard-tools" role="group" aria-label="Whiteboard tools">
+        <label class="brush-color"><span>Color</span><input id="whiteboardColor" type="color" value="#ff463c" aria-label="Whiteboard color"></label>
+        <label class="brush-size"><span>Size</span><input id="whiteboardSize" type="range" min="1" max="32" step="1" value="7"><output id="whiteboardSizeValue">7</output></label>
+        <div class="tool-actions">
+            <button id="whiteboardClip" type="button">Clip to PC</button>
+            <button id="whiteboardClear" class="danger-button" type="button">Clear ink</button>
+        </div>
+    </div>
+    <section id="settingsPanel" class="settings-panel" aria-label="Input settings" hidden>
+        <div class="settings-toggles">
+            <label class="toggle"><input id="pinchZoom" type="checkbox"> Pinch zoom</label>
+            <label class="toggle"><input id="rotateGesture" type="checkbox"> Rotate</label>
+            <label class="toggle"><input id="keepAwake" type="checkbox"> Keep awake</label>
+            <label class="toggle"><input id="stretchMapping" type="checkbox"> Stretch</label>
+        </div>
+        <div class="pressure-controls">
+            <label class="pressure-control">
+                <span>Full pressure</span>
+                <input id="pressureMax" type="range" min="0.40" max="1.00" step="0.01" value="0.70">
+                <output id="pressureMaxValue">0.70</output>
+            </label>
+            <label class="pressure-control">
+                <span>Curve</span>
+                <input id="pressureCurve" type="range" min="0.35" max="1.50" step="0.05" value="0.80">
+                <output id="pressureCurveValue">0.80</output>
+            </label>
+            <button id="usePeak" type="button" disabled>Use peak</button>
+        </div>
+        <div class="metrics" aria-label="Input diagnostics">
+            <div class="metric"><b>Device</b><span id="device">—</span></div>
+            <div class="metric"><b>Pressure raw → out</b><span id="pressureMetric">0.000 → 0.000</span></div>
+            <div class="metric"><b>Tilt</b><span id="tilt">0°, 0°</span></div>
+            <div class="metric"><b>Position / stroke</b><span id="position">0.000, 0.000</span></div>
+            <div class="metric connection-metric"><b>Connection</b><span id="connectionDetail">Connecting…</span></div>
+        </div>
+    </section>
+</header>
+
+<div id="gestureToast" role="status" aria-live="polite"></div>
+<video id="wakeFallbackVideo" playsinline aria-hidden="true"
+    style="position:fixed;width:2px;height:2px;opacity:0.01;pointer-events:none;left:-10px;top:-10px"></video>
+
+<section id="markupView">
+    <div class="markup-toolbar" role="group" aria-label="Image markup tools">
+        <label class="brush-color"><span>Color</span><input id="markupColor" type="color" value="#ff3b30" aria-label="Markup color"></label>
+        <label class="brush-size"><span>Size</span><input id="markupSize" type="range" min="2" max="28" step="1" value="7"><output id="markupSizeValue">7</output></label>
+        <label class="toggle markup-finger-toggle"><input id="markupFingerDraw" type="checkbox"> Finger draw</label>
+        <span id="markupInputMode" class="markup-input-mode"></span>
+        <div class="tool-actions markup-actions">
+            <button id="markupClear" class="danger-button" type="button">Clear ink</button>
+            <button id="markupClose" type="button">Close</button>
+            <button id="markupSend" class="primary-button" type="button" disabled>Send back</button>
+        </div>
+    </div>
+    <div id="markupStage">
+        <canvas id="markupCanvas"></canvas>
+    </div>
+</section>
+
+<main id="pad" aria-label="Pencil input surface">
+    <div id="mappingOutline" hidden></div>
+    <div id="cursor"></div>
+    <div id="pressure">Touch with Apple Pencil to begin</div>
+</main>
+
+<script>
+@WEB_SCRIPT@
+</script>
+</body>
+</html>

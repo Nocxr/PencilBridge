@@ -1,425 +1,17 @@
-#pragma once
-
-#include <string_view>
-
-inline constexpr std::string_view kWebUi = R"PBHTML(
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#111318">
-<title>PencilBridge</title>
-<style>
-:root {
-    color-scheme: dark;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-    background: #111318;
-    color: #f4f5f7;
-}
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body {
-    margin: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background: #111318;
-    user-select: none;
-    -webkit-user-select: none;
-    -webkit-touch-callout: none;
-}
-body { display: flex; flex-direction: column; overscroll-behavior: none; }
-header {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
-    border-bottom: 1px solid #2a2e36;
-    background: #171a20;
-}
-.brand { font-weight: 700; letter-spacing: .01em; white-space: nowrap; }
-.status { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 14px; color: #aeb4bf; }
-.dot { width: 9px; height: 9px; border-radius: 50%; background: #8d939e; flex: 0 0 auto; }
-.dot.live { background: #63d58a; }
-.spacer { flex: 1; }
-label.toggle {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 14px;
-    color: #d5d9e0;
-    white-space: nowrap;
-}
-input[type=checkbox] { width: 20px; height: 20px; }
-.whiteboard-tools {
-    display: none;
-    align-items: center;
-    gap: 6px;
-    color: #cfd5de;
-    font-size: 12px;
-}
-body.whiteboard-active .whiteboard-tools {
-    display: inline-flex;
-}
-.whiteboard-tools label {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-}
-.whiteboard-tools input[type=range] {
-    width: 90px;
-}
-.whiteboard-tools input[type=color] {
-    width: 34px;
-    height: 28px;
-    border: 0;
-    padding: 0;
-    background: transparent;
-}
-.header-button {
-    border: 1px solid #3a414d;
-    border-radius: 7px;
-    background: #20252d;
-    color: #e4e7ec;
-    padding: 6px 9px;
-    font: inherit;
-    white-space: nowrap;
-}
-.pressure-controls {
-    flex: 0 0 auto;
-    display: grid;
-    grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 14px;
-    border-bottom: 1px solid #2a2e36;
-    background: #14171c;
-}
-.pressure-control {
-    display: grid;
-    grid-template-columns: auto 1fr auto;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    font-size: 12px;
-    color: #c7ccd5;
-}
-.pressure-control input[type=range] { width: 100%; min-width: 80px; }
-.pressure-control output {
-    min-width: 42px;
-    text-align: right;
-    font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-.pressure-controls button {
-    border: 1px solid #3a414d;
-    border-radius: 7px;
-    background: #20252d;
-    color: #e4e7ec;
-    padding: 6px 10px;
-    font: inherit;
-}
-.metrics {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(62px, 1fr));
-    gap: 1px;
-    background: #2a2e36;
-    border-bottom: 1px solid #2a2e36;
-}
-.metric { background: #171a20; padding: 7px 10px; min-width: 0; }
-.metric b { display: block; font-size: 11px; color: #858d99; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
-.metric span { display: block; margin-top: 2px; font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#pad {
-    position: relative;
-    flex: 1 1 auto;
-    min-height: 0;
-    touch-action: none;
-    user-select: none;
-    -webkit-user-select: none;
-    background:
-        linear-gradient(#1c2027 1px, transparent 1px),
-        linear-gradient(90deg, #1c2027 1px, transparent 1px),
-        #111318;
-    background-size: 48px 48px;
-    overflow: hidden;
-}
-#pad::after {
-    content: "PENCIL / TOUCH SURFACE";
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    color: #343a45;
-    font-weight: 700;
-    font-size: clamp(18px, 3vw, 34px);
-    letter-spacing: .08em;
-    pointer-events: none;
-}
-#cursor {
-    position: absolute;
-    width: 26px;
-    height: 26px;
-    left: 0;
-    top: 0;
-    margin: -13px 0 0 -13px;
-    border: 2px solid #f4f5f7;
-    border-radius: 50%;
-    pointer-events: none;
-    display: none;
-    z-index: 3;
-}
-#cursor::before, #cursor::after {
-    content: "";
-    position: absolute;
-    background: #f4f5f7;
-}
-#cursor::before { width: 1px; height: 38px; left: 11px; top: -8px; }
-#cursor::after { width: 38px; height: 1px; top: 11px; left: -8px; }
-#markupView {
-    display: none;
-    flex: 1 1 auto;
-    user-select: none;
-    -webkit-user-select: none;
-    -webkit-touch-callout: none;
-    min-height: 0;
-    flex-direction: column;
-    background: #0d0f13;
-}
-.markup-toolbar {
-    flex: 0 0 auto;
-    display: flex;
-    gap: 10px;
-    align-items: center;
-    padding: 8px 12px;
-    border-bottom: 1px solid #2a2e36;
-    background: #171a20;
-    min-width: 0;
-}
-.markup-toolbar label {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    white-space: nowrap;
-    color: #d5d9e0;
-}
-.markup-toolbar .markup-finger-toggle {
-    font-size: 13px;
-}
-.markup-input-mode {
-    color: #858d99;
-    font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
-    white-space: nowrap;
-}
-body.markup-active .pressure-controls,
-body.markup-active .metrics {
-    display: none;
-}
-.markup-toolbar button {
-    border: 1px solid #3a414d;
-    border-radius: 7px;
-    background: #20252d;
-    color: #e4e7ec;
-    padding: 7px 11px;
-    font: inherit;
-}
-.markup-toolbar input[type=color] {
-    width: 42px;
-    height: 32px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-}
-.markup-toolbar input[type=range] { width: 130px; }
-#markupStage {
-    flex: 1 1 auto;
-    min-height: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    padding: 10px 10px calc(10px + env(safe-area-inset-bottom));
-}
-#markupCanvas {
-    display: block;
-    max-width: none;
-    max-height: none;
-    background: #fff;
-    box-shadow: 0 8px 28px rgba(0,0,0,.38);
-    touch-action: none;
-    user-select: none;
-    -webkit-user-select: none;
-    -webkit-touch-callout: none;
-    -webkit-user-drag: none;
-}
-#gestureToast {
-    position: fixed;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%) scale(.92);
-    padding: 12px 18px;
-    border: 1px solid rgba(255,255,255,.24);
-    border-radius: 10px;
-    background: rgba(10,12,16,.82);
-    color: #f4f5f7;
-    font-weight: 700;
-    letter-spacing: .08em;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 90ms ease, transform 90ms ease;
-    z-index: 5;
-}
-#gestureToast.show {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
-}
-body.whiteboard-active #pad {
-    box-shadow: inset 0 0 0 2px #ff41b4;
-}
-body.whiteboard-active #pressure::before {
-    content: "WHITEBOARD • ";
-    color: #ff41b4;
-}
-
-#pressure {
-    position: absolute;
-    left: 14px;
-    bottom: calc(14px + env(safe-area-inset-bottom));
-    padding: 7px 10px;
-    border-radius: 8px;
-    background: rgba(15,17,21,.72);
-    color: #c7ccd5;
-    font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
-    pointer-events: none;
-}
-@media (max-width: 650px) {
-    header { flex-wrap: wrap; }
-
-    body.phone-mode:not(.markup-active) .pressure-controls {
-        display: none;
-    }
-    body.phone-mode:not(.markup-active) .metrics {
-        grid-template-columns: repeat(2, 1fr);
-    }
-    body.phone-mode:not(.markup-active) header {
-        padding-left: 9px;
-        padding-right: 9px;
-        gap: 8px;
-    }
-    body.phone-mode:not(.markup-active) .brand {
-        font-size: 14px;
-    }
-    body.phone-mode:not(.markup-active) .status {
-        font-size: 12px;
-    }
-    .status { order: 3; flex-basis: 100%; }
-    .pressure-controls { grid-template-columns: 1fr; }
-    .metrics { grid-template-columns: repeat(2, 1fr); }
-
-    body.markup-active header {
-        display: none;
-    }
-    .markup-toolbar {
-        flex-wrap: wrap;
-        gap: 7px 8px;
-        padding: calc(7px + env(safe-area-inset-top)) 8px 7px;
-    }
-    .markup-toolbar strong {
-        flex: 0 0 auto;
-    }
-    .markup-toolbar .spacer {
-        display: none;
-    }
-    .markup-toolbar input[type=range] {
-        width: min(34vw, 120px);
-    }
-    .markup-toolbar button {
-        padding: 7px 9px;
-        font-size: 13px;
-    }
-    .markup-toolbar .markup-finger-toggle {
-        font-size: 12px;
-    }
-    #markupStage {
-        padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
-    }
-}
-</style>
-</head>
-<body>
-<header>
-    <div class="brand">PencilBridge</div>
-    <div class="status"><span id="dot" class="dot"></span><span id="statusText">Connecting…</span></div>
-    <div class="spacer"></div>
-    <label class="toggle"><input id="fingerDraw" type="checkbox"> Finger draw</label>
-    <label class="toggle"><input id="fingerMouse" type="checkbox"> Finger mouse</label>
-    <label class="toggle"><input id="pinchZoom" type="checkbox"> Pinch zoom</label>
-    <label class="toggle"><input id="rotateGesture" type="checkbox"> Rotate</label>
-    <label class="toggle"><input id="keepAwake" type="checkbox"> Keep awake</label>
-    <label class="toggle"><input id="whiteboardMode" type="checkbox"> Whiteboard</label>
-    <span id="whiteboardTools" class="whiteboard-tools">
-        <input id="whiteboardColor" type="color" value="#ff463c" aria-label="Whiteboard color">
-        <label>Size <input id="whiteboardSize" type="range" min="1" max="32" step="1" value="7"></label>
-        <output id="whiteboardSizeValue">7</output>
-    </span>
-    <button id="whiteboardClip" class="header-button" type="button">Clip</button>
-    <button id="whiteboardClear" class="header-button" type="button">Clear ink</button>
-</header>
-
-<div class="pressure-controls">
-    <label class="pressure-control">
-        <span>Full pressure</span>
-        <input id="pressureMax" type="range" min="0.40" max="1.00" step="0.01" value="0.70">
-        <output id="pressureMaxValue">0.70</output>
-    </label>
-    <label class="pressure-control">
-        <span>Curve</span>
-        <input id="pressureCurve" type="range" min="0.35" max="1.50" step="0.05" value="0.80">
-        <output id="pressureCurveValue">0.80</output>
-    </label>
-    <button id="usePeak" type="button">Use peak</button>
-</div>
-
-<div class="metrics">
-    <div class="metric"><b>Device</b><span id="device">—</span></div>
-    <div class="metric"><b>Pressure raw → out</b><span id="pressureMetric">0.000 → 0.000</span></div>
-    <div class="metric"><b>Tilt</b><span id="tilt">0°, 0°</span></div>
-    <div class="metric"><b>Position / stroke</b><span id="position">0.000, 0.000</span></div>
-</div>
-
-<div id="gestureToast"></div>
-<video id="wakeFallbackVideo" playsinline aria-hidden="true"
-    style="position:fixed;width:2px;height:2px;opacity:0.01;pointer-events:none;left:-10px;top:-10px"></video>
-
-<section id="markupView">
-    <div class="markup-toolbar">
-        <strong>Markup</strong><span id="markupInputMode" class="markup-input-mode"></span>
-        <input id="markupColor" type="color" value="#ff3b30" aria-label="Markup color">
-        <label class="markup-size-control">Size <input id="markupSize" type="range" min="2" max="28" step="1" value="7"></label>
-        <label class="markup-finger-toggle"><input id="markupFingerDraw" type="checkbox"> Finger Draw</label>
-        <button id="markupClear" type="button">Clear Markup</button>
-        <div class="spacer"></div>
-        <button id="markupClose" type="button">Close</button>
-        <button id="markupSend" type="button">Send Back</button>
-    </div>
-    <div id="markupStage">
-        <canvas id="markupCanvas"></canvas>
-    </div>
-</section>
-
-<main id="pad" aria-label="Pencil input surface">
-    <div id="cursor"></div>
-    <div id="pressure">Touch with Apple Pencil to begin</div>
-</main>
-
-<script>
 (function () {
     'use strict';
 
     var pad = document.getElementById('pad');
+    var mappingOutline = document.getElementById('mappingOutline');
+    var stretchMapping = document.getElementById('stretchMapping');
     var dot = document.getElementById('dot');
     var statusText = document.getElementById('statusText');
+    var statusLatency = document.getElementById('statusLatency');
+    var connectionDetail = document.getElementById('connectionDetail');
+    var settingsToggle = document.getElementById('settingsToggle');
+    var settingsPanel = document.getElementById('settingsPanel');
+    var fingerHint = document.getElementById('fingerHint');
+    var markupSizeValue = document.getElementById('markupSizeValue');
     var fingerDraw = document.getElementById('fingerDraw');
     var fingerMouse = document.getElementById('fingerMouse');
     var pinchZoom = document.getElementById('pinchZoom');
@@ -458,6 +50,16 @@ body.whiteboard-active #pressure::before {
 
     var socket = null;
     var reconnectTimer = null;
+    var heartbeatTimer = null;
+    var pageSuspended = false;
+    var lastPong = 0;
+    var roundTripMs = null;
+    var hostDispatchUs = null;
+    var lastStrokeProbe = 0;
+    var targetAspect = 0;
+    var droppedMoves = 0;
+    var MAX_MOVE_BACKLOG = 16 * 1024;
+    var MAX_INPUT_BACKLOG = 256 * 1024;
     var activeTouchId = null;
     var penActive = false;
     var penRestarts = 0;
@@ -491,6 +93,10 @@ body.whiteboard-active #pressure::before {
     var FINGER_MOUSE_DELAY_MS = 120;
 
     var markupImage = null;
+    var markupSending = false;
+    var markupGeneration = 0;
+    var layoutFrame = 0;
+    var connectionLive = false;
     var markupDrawing = false;
     var markupPointerId = null;
     var markupLastX = 0;
@@ -502,7 +108,9 @@ body.whiteboard-active #pressure::before {
     var markupTouchType = null;
 
     function loadNumber(key, fallback) {
-        var value = Number(localStorage.getItem(key));
+        var saved = localStorage.getItem(key);
+        if (saved === null) return fallback;
+        var value = Number(saved);
         return Number.isFinite(value) ? value : fallback;
     }
 
@@ -574,6 +182,13 @@ body.whiteboard-active #pressure::before {
         localStorage.getItem('pencilbridge.rotateGesture') === '1';
     keepAwake.checked =
         localStorage.getItem('pencilbridge.keepAwake') === '1';
+    stretchMapping.checked = localStorage.getItem('pencilbridge.stretchMapping') === '1';
+    stretchMapping.addEventListener('change', function () {
+        sendCommand('release');
+        resetInputState();
+        localStorage.setItem('pencilbridge.stretchMapping', stretchMapping.checked ? '1' : '0');
+        refreshPadRect();
+    });
 
     pinchZoom.addEventListener('change', function () {
         localStorage.setItem(
@@ -663,7 +278,7 @@ body.whiteboard-active #pressure::before {
         showGestureToast(
             fallbackStarted
                 ? 'KEEP AWAKE FALLBACK'
-                : 'KEEP AWAKE NEEDS HTTPS');
+                : 'KEEP AWAKE UNAVAILABLE — USE IPAD AUTO-LOCK SETTINGS');
     }
 
     async function releaseWakeLock() {
@@ -690,10 +305,53 @@ body.whiteboard-active #pressure::before {
     });
 
     function applyWhiteboardUiState(active) {
+        var changed = document.body.classList.contains('whiteboard-active') !== active;
+        if (changed) {
+            resetInputState();
+            latestTelemetry = null;
+            cursor.style.display = 'none';
+        }
         whiteboardMode.checked = active;
-        document.body.classList.toggle(
-            'whiteboard-active',
-            active);
+        document.body.classList.toggle('whiteboard-active', active);
+        updateActionAvailability();
+        if (changed) refreshLayout();
+    }
+
+    function updateFingerHint() {
+        fingerHint.textContent = fingerDraw.checked ? 'Finger inks' :
+            fingerMouse.checked ? 'Finger controls mouse' : 'Gestures only';
+    }
+
+    function setSettingsOpen(open) {
+        if (settingsPanel.hidden === !open) return;
+        sendCommand('release');
+        resetInputState();
+        settingsPanel.hidden = !open;
+        settingsToggle.setAttribute('aria-expanded', String(open));
+        refreshLayout();
+    }
+
+    settingsToggle.addEventListener('click', function () {
+        setSettingsOpen(settingsPanel.hidden);
+    });
+    fingerDraw.addEventListener('change', updateFingerHint);
+    fingerMouse.addEventListener('change', updateFingerHint);
+    updateFingerHint();
+
+    function refreshLayout() {
+        if (layoutFrame) cancelAnimationFrame(layoutFrame);
+        layoutFrame = requestAnimationFrame(function () {
+            layoutFrame = 0;
+            refreshPadRect();
+            fitMarkupCanvas();
+        });
+    }
+
+    function updateActionAvailability() {
+        whiteboardMode.disabled = !connectionLive;
+        whiteboardClip.disabled = !connectionLive || !whiteboardMode.checked;
+        whiteboardClear.disabled = !connectionLive || !whiteboardMode.checked;
+        markupSend.disabled = !connectionLive || !markupImage || markupSending;
     }
 
     function parseHexColor(value) {
@@ -764,13 +422,11 @@ body.whiteboard-active #pressure::before {
     });
 
     whiteboardClip.addEventListener('click', function () {
-        sendCommand('whiteboard,clip');
-        showGestureToast('CLIPPED TO PC');
+        if (sendLive('cmd,whiteboard,clip', false)) showGestureToast('CLIP REQUESTED');
     });
 
     whiteboardClear.addEventListener('click', function () {
-        sendCommand('whiteboard,clear');
-        showGestureToast('INK CLEARED');
+        if (sendLive('cmd,whiteboard,clear', false)) showGestureToast('CLEAR REQUESTED');
     });
 
     document.addEventListener('visibilitychange', function () {
@@ -779,6 +435,8 @@ body.whiteboard-active #pressure::before {
                 acquireWakeLock();
             }
         } else {
+            sendCommand('release');
+            resetInputState();
             wakeLock = null;
             if (wakeFallbackStream) {
                 wakeFallbackVideo.pause();
@@ -828,54 +486,125 @@ body.whiteboard-active #pressure::before {
     });
 
     function setConnection(isLive, text) {
+        connectionLive = isLive;
         dot.classList.toggle('live', isLive);
-        statusText.textContent = text;
+        var label = isLive ? 'Connected' :
+            text === 'Connecting…' ? 'Connecting…' : 'Disconnected';
+        if (statusText.textContent !== label) statusText.textContent = label;
+        var latency = isLive && Number.isFinite(roundTripMs) ? Math.round(roundTripMs) + ' ms' : '';
+        if (statusLatency.textContent !== latency) statusLatency.textContent = latency;
+        connectionDetail.textContent = text;
+        updateActionAvailability();
+    }
+
+    function resetInputState() {
+        clearPendingFingerTimer();
+        penActive = false;
+        activeTouchId = null;
+        nativePadStylusId = null;
+        activeFingerSample = null;
+        activeFingerMode = null;
+        pendingFingerDown = null;
+        pendingFingerMode = null;
+        touchGesture.clear();
+        touchGestureMaxCount = 0;
+        nativeGestureActive = false;
+        pinchLastDistance = null;
+        pinchWheelAccumulator = 0;
+        lastInputTime = 0;
+    }
+
+    // TCP preserves event order. Under congestion discard only new move/hover
+    // samples; if even edge events cannot fit, reconnect and release host input.
+    function sendLive(message, motion) {
+        if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+        if (motion && socket.bufferedAmount > MAX_MOVE_BACKLOG) {
+            droppedMoves += 1;
+            return false;
+        }
+        if (socket.bufferedAmount > MAX_INPUT_BACKLOG) {
+            socket.close();
+            return false;
+        }
+        socket.send(message);
+        return true;
     }
 
     function connect() {
         clearTimeout(reconnectTimer);
+        if (pageSuspended || (socket && (socket.readyState === WebSocket.OPEN ||
+                socket.readyState === WebSocket.CONNECTING))) return;
         setConnection(false, 'Connecting…');
-
+        var connection;
         try {
-            var websocketScheme =
-                location.protocol === 'https:' ? 'wss://' : 'ws://';
-            socket = new WebSocket(
-                websocketScheme + location.host + '/ws');
-            socket.binaryType = 'arraybuffer';
+            var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+            connection = new WebSocket(scheme + location.host + '/ws');
+            socket = connection;
+            connection.binaryType = 'arraybuffer';
         } catch (error) {
             setConnection(false, 'Connection failed');
             reconnectTimer = setTimeout(connect, 1200);
             return;
         }
 
-        socket.addEventListener('open', function () {
+        connection.addEventListener('open', function () {
+            if (socket !== connection || pageSuspended) { connection.close(); return; }
+            resetInputState();
+            lastPong = performance.now();
+            roundTripMs = null;
             setConnection(true, 'Connected');
             sendWhiteboardBrushSettings();
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = setInterval(function () {
+                if (socket !== connection || connection.readyState !== WebSocket.OPEN) return;
+                var now = performance.now();
+                if (now - lastPong > 16000) { connection.close(); return; }
+                if (connection.bufferedAmount <= MAX_MOVE_BACKLOG)
+                    connection.send('ping,' + now.toFixed(1));
+            }, 4000);
+            connection.send('ping,' + performance.now().toFixed(1));
         });
 
-        socket.addEventListener('close', function () {
+        connection.addEventListener('close', function () {
+            if (socket !== connection) return;
+            clearInterval(heartbeatTimer);
+            socket = null;
+            resetInputState();
             setConnection(false, 'Disconnected — retrying');
-            reconnectTimer = setTimeout(connect, 1200);
+            if (!pageSuspended) reconnectTimer = setTimeout(connect, 1200);
         });
 
-        socket.addEventListener('error', function () {
-            setConnection(false, 'Connection error');
+        connection.addEventListener('error', function () {
+            if (socket === connection) setConnection(false, 'Connection error');
         });
 
-        socket.addEventListener('message', function (event) {
+        connection.addEventListener('message', function (event) {
+            if (socket !== connection) return;
             if (typeof event.data === 'string') {
                 var parts = event.data.split(',');
-                if (parts.length === 3 &&
-                    parts[0] === 'state' &&
-                    parts[1] === 'whiteboard') {
+                if (parts[0] === 'pong' && parts.length === 3) {
+                    lastPong = performance.now();
+                    roundTripMs = Math.max(0, lastPong - Number(parts[1]));
+                    hostDispatchUs = Number(parts[2]);
+                    setConnection(true, 'Connected · RTT ' + roundTripMs.toFixed(0) + ' ms · host ' +
+                        (hostDispatchUs / 1000).toFixed(2) + ' ms');
+                } else if (parts.length === 3 && parts[0] === 'state' && parts[1] === 'whiteboard') {
                     applyWhiteboardUiState(parts[2] === '1');
+                } else if (parts.length === 4 && parts[0] === 'state' && parts[1] === 'mapping') {
+                    var w = Number(parts[2]), h = Number(parts[3]);
+                    var aspect = w > 0 && h > 0 ? w / h : 0;
+                    if (aspect !== targetAspect) {
+                        sendCommand('release');
+                        resetInputState();
+                        targetAspect = aspect;
+                        refreshPadRect();
+                    }
                 }
                 return;
             }
             openMarkupImage(event.data);
         });
     }
-
 
     function fitMarkupCanvas() {
         if (!markupCanvas.width ||
@@ -884,12 +613,12 @@ body.whiteboard-active #pressure::before {
             return;
         }
         var rect = markupStage.getBoundingClientRect();
-        var availableWidth = Math.max(1, rect.width - 12);
-        var availableHeight = Math.max(1, rect.height - 12);
+        var style = getComputedStyle(markupStage);
+        var availableWidth = Math.max(1, rect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+        var availableHeight = Math.max(1, rect.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
         var scale = Math.min(
             availableWidth / markupCanvas.width,
-            availableHeight / markupCanvas.height,
-            1);
+            availableHeight / markupCanvas.height);
         markupCanvas.style.width =
             Math.max(1, Math.round(markupCanvas.width * scale)) + 'px';
         markupCanvas.style.height =
@@ -907,13 +636,20 @@ body.whiteboard-active #pressure::before {
     }
 
     function openMarkupImage(buffer) {
+        var generation = ++markupGeneration;
         var blob = new Blob([buffer], { type: 'image/png' });
         var url = URL.createObjectURL(blob);
         var image = new Image();
 
         image.onload = function () {
             URL.revokeObjectURL(url);
+            if (generation !== markupGeneration) return;
+            sendCommand('release');
+            resetInputState();
             markupImage = image;
+            markupSending = false;
+            markupSend.textContent = 'Send back';
+            updateActionAvailability();
             markupCanvas.width = image.naturalWidth;
             markupCanvas.height = image.naturalHeight;
             redrawMarkupBase();
@@ -923,7 +659,7 @@ body.whiteboard-active #pressure::before {
             pad.style.display = 'none';
             markupView.style.display = 'flex';
             document.body.classList.add('markup-active');
-            requestAnimationFrame(fitMarkupCanvas);
+            refreshLayout();
             showGestureToast('CLIP READY');
         };
 
@@ -936,13 +672,19 @@ body.whiteboard-active #pressure::before {
     }
 
     function closeMarkup() {
+        ++markupGeneration;
+        markupSending = false;
+        markupImage = null;
+        markupSend.textContent = 'Send back';
+        updateActionAvailability();
+        resetMarkupStroke();
         markupDrawing = false;
         markupPointerId = null;
         markupRect = null;
         markupView.style.display = 'none';
         document.body.classList.remove('markup-active');
         pad.style.display = '';
-        refreshPadRect();
+        refreshLayout();
     }
 
     function canDrawMarkup(event) {
@@ -1402,33 +1144,85 @@ body.whiteboard-active #pressure::before {
 
     markupClose.addEventListener('click', closeMarkup);
 
+    markupSize.addEventListener('input', function () {
+        markupSizeValue.textContent = markupSize.value;
+    });
+    markupSizeValue.textContent = markupSize.value;
+
     markupSend.addEventListener('click', function () {
-        if (!socket || socket.readyState !== WebSocket.OPEN || !markupCanvas.width) {
-            showGestureToast('NOT CONNECTED');
-            return;
+        if (!connectionLive || !socket || socket.readyState !== WebSocket.OPEN ||
+            !markupImage || markupSending) return;
+
+        var destination = socket;
+        var generation = markupGeneration;
+        markupSending = true;
+        markupSend.textContent = 'Sending…';
+        updateActionAvailability();
+
+        function finish(message) {
+            if (generation !== markupGeneration) return;
+            markupSending = false;
+            markupSend.textContent = 'Send back';
+            updateActionAvailability();
+            showGestureToast(message);
         }
 
-        markupCanvas.toBlob(function (blob) {
-            if (!blob) {
-                showGestureToast('EXPORT ERROR');
-                return;
-            }
-            blob.arrayBuffer().then(function (buffer) {
-                socket.send(buffer);
-                showGestureToast('SENT TO PC');
-            });
-        }, 'image/png');
+        try {
+            markupCanvas.toBlob(function (blob) {
+                if (generation !== markupGeneration) return;
+                if (!blob) { finish('EXPORT ERROR'); return; }
+                if (blob.size > 32 * 1024 * 1024) { finish('IMAGE TOO LARGE'); return; }
+                blob.arrayBuffer().then(function (buffer) {
+                    if (generation !== markupGeneration) return;
+                    if (destination !== socket || destination.readyState !== WebSocket.OPEN) {
+                        finish('NOT CONNECTED'); return;
+                    }
+                    if (destination.bufferedAmount > MAX_MOVE_BACKLOG) {
+                        finish('CONNECTION BUSY — RETRY'); return;
+                    }
+                    destination.send(buffer);
+                    finish('IMAGE SENT');
+                }).catch(function () { finish('EXPORT OR SEND ERROR'); });
+            }, 'image/png');
+        } catch (_) {
+            finish('EXPORT ERROR');
+        }
     });
 
     function refreshPadRect() {
-        padRect = pad.getBoundingClientRect();
+        var next = pad.getBoundingClientRect();
+        if (padRect && (next.left !== padRect.left || next.top !== padRect.top ||
+                next.width !== padRect.width || next.height !== padRect.height)) {
+            if (penActive || activeTouchId !== null || touchGesture.size || pendingFingerDown) {
+                sendCommand('release');
+                resetInputState();
+            }
+            latestTelemetry = null;
+            cursor.style.display = 'none';
+        }
+        padRect = next;
+        var rect = mappingRect();
+        mappingOutline.hidden = !targetAspect || stretchMapping.checked;
+        mappingOutline.style.left = (rect.left - padRect.left) + 'px';
+        mappingOutline.style.top = (rect.top - padRect.top) + 'px';
+        mappingOutline.style.width = rect.width + 'px';
+        mappingOutline.style.height = rect.height + 'px';
+    }
+
+    function mappingRect() {
+        var rect = padRect;
+        if (!targetAspect || stretchMapping.checked || !rect.width || !rect.height) return rect;
+        var width = Math.min(rect.width, rect.height * targetAspect);
+        var height = Math.min(rect.height, rect.width / targetAspect);
+        return { left: rect.left + (rect.width - width) / 2,
+            top: rect.top + (rect.height - height) / 2, width: width, height: height };
     }
 
     function normalized(event) {
         if (!padRect) {
             refreshPadRect();
         }
-        var rect = padRect;
+        var rect = mappingRect();
         var x = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
         var y = Math.max(0, Math.min(1, (event.clientY - rect.top) / Math.max(1, rect.height)));
         return { x: x, y: y, rect: rect };
@@ -1453,6 +1247,7 @@ body.whiteboard-active #pressure::before {
         var outputPressure = type === 'pen' ? mappedPressure(rawPressure) : rawPressure;
         if (type === 'pen' && rawPressure > peakPressure) {
             peakPressure = rawPressure;
+            usePeak.disabled = peakPressure <= 0.05;
         }
         deviceText.textContent = type === 'pen' ? 'Apple Pencil / pen' : type;
         pressureMetric.textContent = rawPressure.toFixed(3) + ' → ' + outputPressure.toFixed(3);
@@ -1460,7 +1255,8 @@ body.whiteboard-active #pressure::before {
         positionText.textContent =
             sample.x.toFixed(3) + ', ' + sample.y.toFixed(3) +
             '  r' + penRestarts + '/c' + penCancels +
-            '  gap≤' + strokeMaxGapMs.toFixed(0) + 'ms';
+            '  gap≤' + strokeMaxGapMs.toFixed(0) + 'ms' +
+            '  dropped ' + droppedMoves;
 
         cursor.style.display = 'block';
         cursor.style.left = (sample.clientX - padRect.left) + 'px';
@@ -1542,7 +1338,7 @@ body.whiteboard-active #pressure::before {
         if (!socket || socket.readyState !== WebSocket.OPEN) {
             return;
         }
-        socket.send('cmd,' + command);
+        sendLive('cmd,' + command, false);
         if (command === 'undo' || command === 'redo') {
             showGestureToast(command === 'undo' ? 'UNDO' : 'REDO');
         }
@@ -1601,7 +1397,7 @@ body.whiteboard-active #pressure::before {
         }
 
         var point = normalized(sample);
-        socket.send([
+        sendLive([
             'g',
             phase,
             point.x.toFixed(6),
@@ -1610,7 +1406,7 @@ body.whiteboard-active #pressure::before {
             '0',
             '0',
             String(sample.pointerId || 0)
-        ].join(','));
+        ].join(','), phase === 'm');
     }
 
     function twoFingerEntries() {
@@ -1649,11 +1445,11 @@ body.whiteboard-active #pressure::before {
             clientY: centerY
         });
 
-        socket.send(
+        sendLive(
             'cmd,zoom,' +
             String(steps) + ',' +
             point.x.toFixed(6) + ',' +
-            point.y.toFixed(6));
+            point.y.toFixed(6), true);
     }
 
     function updatePinchZoom() {
@@ -2031,7 +1827,11 @@ body.whiteboard-active #pressure::before {
             String(event.pointerId || 0)
         ].join(',');
 
-        socket.send(message);
+        var sent = sendLive(message, phase === 'm' || phase === 'h');
+        if (sent && penLike && (phase === 'd' || (phase === 'm' && now - lastStrokeProbe >= 500))) {
+            lastStrokeProbe = now;
+            sendLive('ping,' + now.toFixed(1), true);
+        }
 
         if (penLike && (phase === 'u' || phase === 'c')) {
             penActive = false;
@@ -2087,6 +1887,9 @@ body.whiteboard-active #pressure::before {
 
     pad.addEventListener('pointermove', function (event) {
         if (useNativeIosTouchInk) {
+            // Native touch still handles contact; use Pointer Events only for real hover.
+            if (event.pointerType === 'pen' && !penActive && !event.buttons && !event.pressure)
+                sendEvent(event, 'h');
             return;
         }
 
@@ -2121,8 +1924,18 @@ body.whiteboard-active #pressure::before {
         }
 
         event.preventDefault();
-        sendEvent(event, 'm');
+        if (event.pointerType === 'pen' && !penActive && !event.buttons && !event.pressure) {
+            sendEvent(event, 'h');
+            return;
+        }
+        var samples = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [];
+        if (!samples.length) samples = [event];
+        for (var i = 0; i < samples.length; ++i) sendEvent(samples[i], 'm');
     }, { passive: false });
+
+    pad.addEventListener('pointerleave', function (event) {
+        if (event.pointerType === 'pen' && !penActive) sendEvent(event, 'l');
+    });
 
     window.addEventListener('pointerup', function (event) {
         if (useNativeIosTouchInk || markupDrawing) {
@@ -2449,23 +2262,27 @@ body.whiteboard-active #pressure::before {
         requestAnimationFrame(telemetryFrame);
     }
 
-    window.addEventListener('resize', function () {
-        refreshPadRect();
-        fitMarkupCanvas();
-    });
+    window.addEventListener('resize', refreshLayout);
     window.addEventListener('orientationchange', function () {
-        setTimeout(function () {
-            refreshPadRect();
-            markupRect = null;
-            fitMarkupCanvas();
-        }, 50);
+        setTimeout(refreshLayout, 50);
     });
+    if (typeof ResizeObserver === 'function') {
+        var layoutObserver = new ResizeObserver(refreshLayout);
+        layoutObserver.observe(pad);
+        layoutObserver.observe(markupStage);
+    }
 
     applyWhiteboardUiState(false);
+    updateActionAvailability();
     refreshPadRect();
     requestAnimationFrame(telemetryFrame);
 
     window.addEventListener('pagehide', function () {
+        pageSuspended = true;
+        clearTimeout(reconnectTimer);
+        clearInterval(heartbeatTimer);
+        sendCommand('release');
+        resetInputState();
         resetMarkupStroke();
         cancelActiveFinger();
         nativePadStylusId = null;
@@ -2476,9 +2293,9 @@ body.whiteboard-active #pressure::before {
         }
     });
 
+    window.addEventListener('pageshow', function () {
+        pageSuspended = false;
+        connect();
+    });
     connect();
 }());
-</script>
-</body>
-</html>
-)PBHTML";

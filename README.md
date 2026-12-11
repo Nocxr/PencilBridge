@@ -1,103 +1,48 @@
 # PencilBridge
 
-PencilBridge turns an iPad + Apple Pencil into a LAN input surface for a selected Windows application.
+Use an iPad and Apple Pencil as a LAN input surface for Windows. No native iPad app, screen stream, or external runtime dependencies are required.
 
-The first prototype intentionally focuses on the core path:
+## Start
 
-- Native Win32 host with a target-window picker.
-- Dependency-free HTTP + WebSocket server on port 8765.
-- iPad Safari Pointer Events.
-- Apple Pencil position, pressure, and tilt injected through the Windows synthetic pen API (PT_PEN).
-- Optional one-finger input mapped to the Windows mouse.
-- Absolute mapping from the iPad surface to the selected window's client area.
+Requires Windows 10 1809 or later, CMake 3.24+, and a Visual Studio C++ toolchain. Use GNU Make and Ninja (or select a Visual Studio generator).
 
-There is no screen streaming yet. The goal of this version is to validate that Pencil input reaches apps such as Unreal, Blender, Paint, etc. as useful Windows pen input before adding capture/video.
+```powershell
+make run
+```
 
-## Requirements
+The host opens a normal Windows window and displays its LAN address, e.g. `http://192.168.1.42:8765`. Open it in iPad Safari and select a desktop target window or screen rectangle. Legacy `Build.ps1` and `Run.ps1` also work. See [BUILDING.md](BUILDING.md).
 
-- Windows 10 version 1809 or newer.
-- CMake 3.24+.
-- A Visual Studio C++ toolchain.
-- Ninja is optional; Build.ps1 uses it automatically when installed.
-- iPad and desktop on the same LAN.
+## Windows host
 
-## Build
+The address and live connection status remain at the top. **Copy address** copies the HTTP URL as text. Choose a window from the sorted target list, then use **Focus target** if you want to bring it forward. Select a window zone or screen rectangle for a smaller mapping; **Reset mapping** returns to the full selected window. The mapping line shows its current pixel dimensions.
 
-~~~powershell
-.\Build.ps1
-~~~
+Whiteboard and image markup have separate control rows. **Send image to iPad** is available when an image is on the Windows clipboard and the iPad is connected. The recent Activity log records connection, clipboard, and input messages without replacing the connection indicator. The host supports Tab/Shift+Tab and scales with Windows monitor DPI.
 
-Clean rebuild:
+## Features
 
-~~~powershell
-.\Build.ps1 -Clean
-~~~
+- Windows synthetic pen input: pressure, tilt, calibrated pressure curve, hover on compatible devices.
+- Finger drawing, mouse, pinch/rotation and undo/redo shortcuts.
+- Absolute window, selected zone, or desktop rectangle mapping. The dashed tablet area fits the target aspect ratio by default; enable **Stretch** to use the entire pad.
+- Transparent whiteboard overlay with bounded stroke history, color, size, clearing and screenshot export.
+- Image clipboard markup and return; automatic image forwarding is enabled by default and can be turned off in the host.
+- Browser heartbeat, reconnect, congestion handling and RTT / host processing-time readouts. These are diagnostics, not a physical Pencil-to-screen latency measurement.
 
-## Run
+## LAN-only operation
 
-~~~powershell
-.\Run.ps1
-~~~
+The host serves HTTP and WebSocket on port 8765. There is **no authentication or encryption**. Any reachable device can take over the session and send input; the current client may receive clipboard images. Use a trusted private LAN only, restrict the firewall to that network, and do not forward the port or expose it publicly.
 
-The desktop window shows an address similar to:
+HTTPS previously existed for Safari's Screen Wake Lock API. It has been removed to simplify setup. The browser attempts a best-effort keep-awake fallback; it may not work on every Safari version. If needed, use iPad Auto-Lock settings. Old PencilBridge CA certificates/profiles are not automatically removed; uninstall them manually on Windows/iPad if they are no longer needed.
 
-~~~text
-http://192.168.1.42:8765
-~~~
+## Protocol
 
-Open that address in Safari on the iPad.
+Client text frames: `device,phase,x,y,pressure,tiltX,tiltY,pointerId`. Devices: `p` pen, `t` touch mouse, `g` gesture. Phases: `d` down, `m` move, `u` up, `c` cancel, `h` pen hover, `l` hover leave. Coordinates and pressure are normalized. Commands use `cmd,...`; PNGs use binary messages. `ping,<timestamp>` returns `pong,<timestamp>,<last dispatch microseconds>`. Server state frames convey mapping dimensions and whiteboard mode.
 
-1. Pick the target application/window in PencilBridge on the desktop.
-2. Open the displayed URL on the iPad.
-3. Draw/move with Apple Pencil in the large input area.
-4. Enable **Finger mouse** on the iPad if you also want one-finger mouse control.
+Only one browser session controls the host at a time. The server bounds concurrent connections, message sizes, and pending outgoing clipboard images. Selected targets must remain visible; Windows input injection may be blocked by target elevation/UIPI. Screen streaming and per-app profiles are not implemented.
 
-Windows Firewall may ask whether PencilBridge may accept connections. Allow it on the private network you are using.
+## Source layout
 
-## Input protocol
-
-The webpage sends compact text WebSocket messages:
-
-~~~text
-device,phase,x,y,pressure,tiltX,tiltY,pointerId
-~~~
-
-Examples:
-
-~~~text
-p,d,0.250000,0.500000,0.720000,-8,14,23
-p,m,0.251000,0.501000,0.810000,-8,14,23
-p,u,0.251000,0.501000,0.000000,-8,14,23
-~~~
-
-Devices:
-
-- p = pen
-- t = touch/finger
-
-Phases:
-
-- d = down
-- m = move
-- u = up
-- c = cancel
-- h = pen hover
-
-## Current limitations
-
-- The target window must be visible. PencilBridge maps to its client rectangle in screen space.
-- The host attempts to foreground the selected target on pointer-down, but Windows foreground restrictions still apply.
-- Input into an elevated/admin application can be blocked by Windows integrity/UIPI rules if PencilBridge itself is not elevated.
-- One browser client is handled at a time.
-- There is currently no authentication or TLS. Use it only on a trusted LAN and do not expose port 8765 to the internet.
-- No video/window streaming yet.
-- Apple Pencil Pro-specific gestures such as squeeze/barrel rotation are not part of this first protocol.
-
-## Next useful milestones
-
-After the input path is validated:
-
-1. Add configurable gesture mappings and keyboard modifiers.
-2. Add per-app profiles.
-3. Add a window-capture stream so the iPad can become a true display tablet.
-4. Add pairing/authentication if the bridge is used outside a trusted LAN.
+- `src/main.cpp`: native host, network/session handling, input and whiteboard UI.
+- `src/input_protocol.*`: standalone input parser.
+- `src/clipboard_codec.*`: scoped WIC/COM image conversion.
+- `web/`: HTML, CSS, JavaScript embedded at CMake configure time; no runtime asset directory.
+- `tests/input_protocol.cpp`: focused parser regression checks.

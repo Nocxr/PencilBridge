@@ -30,7 +30,7 @@ switch ($Action) {
     'Run' {
         $target = FullPath $Executable
         if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "Executable missing: $target" }
-        $launch = @{FilePath=$target; WorkingDirectory=$projectRoot; WindowStyle='Hidden'}
+        $launch = @{FilePath=$target; WorkingDirectory=$projectRoot}
         if ($RunArguments) { $launch.ArgumentList = $RunArguments }
         Start-Process @launch
     }
@@ -44,6 +44,10 @@ switch ($Action) {
             throw "Refusing to delete a source directory: $target"
         }
         if (Test-Path -LiteralPath $target) {
+            $cache = Join-Path $target 'CMakeCache.txt'
+            if (!(Test-Path -LiteralPath $cache -PathType Leaf)) { throw 'Refusing to delete a directory without a CMake cache.' }
+            $home = Get-Content -LiteralPath $cache | Where-Object { $_ -like 'CMAKE_HOME_DIRECTORY:INTERNAL=*' } | Select-Object -First 1
+            if (!$home -or ![string]::Equals((FullPath ($home.Substring($home.IndexOf('=') + 1))), $projectRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Build cache does not belong to this checkout.' }
             if ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Refusing to recursively delete a junction or symlink.'
             }
