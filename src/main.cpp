@@ -7,14 +7,13 @@
 #include <bcrypt.h>
 #include <wincrypt.h>
 #include <wincodec.h>
-#define SECURITY_WIN32
-#include <security.h>
-#include <schannel.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cctype>
 #include <climits>
@@ -38,7 +37,6 @@
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -46,6 +44,9 @@
 namespace
 {
 constexpr UINT WM_APP_STATUS = WM_APP + 1;
+constexpr UINT WM_APP_WHITEBOARD = WM_APP + 2;
+constexpr UINT WM_APP_CLIP_WHITEBOARD = WM_APP + 3;
+constexpr UINT_PTR ID_WHITEBOARD_TIMER = 2002;
 constexpr int ID_TARGET_COMBO = 1001;
 constexpr int ID_REFRESH_BUTTON = 1002;
 constexpr int ID_SELECT_ZONE_BUTTON = 1003;
@@ -58,7 +59,6 @@ constexpr int ID_WHITEBOARD_CLIP = 1009;
 constexpr int ID_WHITEBOARD_CLEAR = 1010;
 constexpr UINT_PTR ID_ZONE_TRACK_TIMER = 2001;
 constexpr int kPort = 8765;
-constexpr int kBootstrapPort = 8764;
 constexpr wchar_t kZoneSelectClassName[] = L"PencilBridgeZoneSelect";
 constexpr wchar_t kZoneOutlineClassName[] = L"PencilBridgeZoneOutline";
 constexpr wchar_t kWhiteboardClassName[] = L"PencilBridgeWhiteboardOverlay";
@@ -76,7 +76,7 @@ HWND gStatusText = nullptr;
 HWND gZoneText = nullptr;
 HWND gAutoClipboardCheck = nullptr;
 HWND gZoneSelectWindow = nullptr;
-HWND gZoneOutlineWindow = nullptr;
+std::atomic<HWND> gZoneOutlineWindow{nullptr};
 HWND gZoneOutlineOwner = nullptr;
 HWND gWhiteboardWindow = nullptr;
 HWND gWhiteboardToggle = nullptr;
@@ -129,46 +129,30 @@ std::vector<WindowEntry> gWindows;
 std::atomic<HWND> gTargetWindow{nullptr};
 std::atomic<bool> gRunning{true};
 std::atomic<SOCKET> gListenSocket{INVALID_SOCKET};
-std::atomic<SOCKET> gBootstrapListenSocket{INVALID_SOCKET};
 std::atomic<SOCKET> gWebSocketClient{INVALID_SOCKET};
 std::mutex gWebSocketSendMutex;
 std::mutex gOpenClientSocketsMutex;
 std::vector<SOCKET> gOpenClientSockets;
 std::thread gServerThread;
-std::thread gBootstrapThread;
-
-struct TlsConnection
-{
-    CtxtHandle context{};
-    bool contextValid = false;
-    SecPkgContext_StreamSizes streamSizes{};
-    std::vector<uint8_t> encryptedPending;
-    std::vector<uint8_t> plainPending;
-    std::mutex sendMutex;
-    std::mutex recvMutex;
-
-    ~TlsConnection()
-    {
-        if (contextValid)
-        {
-            DeleteSecurityContext(&context);
-        }
-    }
-};
-
-CredHandle gTlsCredentials{};
-bool gTlsCredentialsValid = false;
-HCERTSTORE gTlsCertificateStore = nullptr;
-PCCERT_CONTEXT gTlsServerCertificate = nullptr;
-std::mutex gTlsConnectionsMutex;
-std::unordered_map<SOCKET, std::shared_ptr<TlsConnection>> gTlsConnections;
-
-IWICImagingFactory* gWicFactory = nullptr;
+std::thread gOutboundThread;
+std::mutex gSessionMutex;
+std::atomic<uint64_t> gSessionGeneration{0};
+std::mutex gOutboundMutex;
+std::condition_variable gOutboundReady;
+HBITMAP gPendingClipboard = nullptr;
+uint64_t gPendingClipboardSession = 0;
+bool gStatePending = false;
+std::atomic<int> gMappingWidth{0};
+std::atomic<int> gMappingHeight{0};
+DWORD gUiThreadId = 0;
+constexpr size_t kMaxWhiteboardSegments = 250000;
+size_t gWhiteboardClearGeneration = 0;
 std::atomic<bool> gAutoSendClipboard{true};
 std::atomic<bool> gIgnoreNextClipboardUpdate{false};
 
 HSYNTHETICPOINTERDEVICE gPenDevice = nullptr;
-std::mutex gInputMutex;
+// The outer input dispatch lock also protects mapping snapshots and state release.
+std::recursive_mutex gInputMutex;
 bool gPenDown = false;
 bool gPenInRange = false;
 POINT gLastPenScreenPoint{};
@@ -345,6 +329,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM)
     return TRUE;
 }
 
+void ReleaseActiveInputState();
 void ClearZone();
 void UpdateZoneOutline();
 void BeginZoneSelection();
@@ -375,11 +360,14 @@ void SelectComboIndex(int index, bool activate)
 {
     if (index < 0 || index >= static_cast<int>(gWindows.size()))
     {
+        ReleaseActiveInputState();
         gTargetWindow.store(nullptr);
         return;
     }
 
     const HWND target = gWindows[static_cast<size_t>(index)].hwnd;
+    std::lock_guard lock(gInputMutex);
+    if (gTargetWindow.load() != target) ReleaseActiveInputState();
     const HWND previousTarget = gTargetWindow.exchange(target);
 
     if (previousTarget && previousTarget != target &&
@@ -429,6 +417,7 @@ void RefreshWindows()
     }
     else
     {
+        ReleaseActiveInputState();
         gTargetWindow.store(nullptr);
         SetWindowTextW(gStatusText, L"No eligible target windows found.");
     }
@@ -486,41 +475,7 @@ std::string GetLocalIPv4()
     return best;
 }
 
-std::string GetConfiguredServerIPv4()
-{
-    std::ifstream file(
-        "Saved/PencilBridge/TLS/server-ip.txt",
-        std::ios::binary);
-    if (file)
-    {
-        std::string configured{
-            std::istreambuf_iterator<char>(file),
-            std::istreambuf_iterator<char>()};
-
-        while (!configured.empty() &&
-               (configured.back() == '\r' ||
-                configured.back() == '\n' ||
-                configured.back() == ' ' ||
-                configured.back() == '\t'))
-        {
-            configured.pop_back();
-        }
-
-        sockaddr_in address{};
-        if (!configured.empty() &&
-            inet_pton(
-                AF_INET,
-                configured.c_str(),
-                &address.sin_addr) == 1)
-        {
-            return configured;
-        }
-    }
-
-    return GetLocalIPv4();
-}
-
-bool RawSendAll(SOCKET socket, const char* data, size_t size)
+bool SendAll(SOCKET socket, const char* data, size_t size)
 {
     size_t sent = 0;
     while (sent < size)
@@ -543,585 +498,14 @@ bool RawSendAll(SOCKET socket, const char* data, size_t size)
     return true;
 }
 
-int RawRecvSome(SOCKET socket, char* data, int size)
+int RecvSome(SOCKET socket, char* data, int size)
 {
     return recv(socket, data, size, 0);
 }
 
-std::shared_ptr<TlsConnection> GetTlsConnection(SOCKET socket)
-{
-    std::lock_guard lock(gTlsConnectionsMutex);
-    const auto it = gTlsConnections.find(socket);
-    return it == gTlsConnections.end()
-        ? nullptr
-        : it->second;
-}
-
-void RegisterTlsConnection(
-    SOCKET socket,
-    const std::shared_ptr<TlsConnection>& connection)
-{
-    std::lock_guard lock(gTlsConnectionsMutex);
-    gTlsConnections[socket] = connection;
-}
-
-void UnregisterTlsConnection(SOCKET socket)
-{
-    std::lock_guard lock(gTlsConnectionsMutex);
-    gTlsConnections.erase(socket);
-}
-
-bool InitializeTlsCredentials()
-{
-    if (gTlsCredentialsValid)
-    {
-        return true;
-    }
-
-    gTlsCertificateStore = CertOpenStore(
-        CERT_STORE_PROV_SYSTEM_W,
-        0,
-        0,
-        CERT_SYSTEM_STORE_CURRENT_USER,
-        L"MY");
-    if (!gTlsCertificateStore)
-    {
-        return false;
-    }
-
-    gTlsServerCertificate = CertFindCertificateInStore(
-        gTlsCertificateStore,
-        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        0,
-        CERT_FIND_SUBJECT_STR_W,
-        L"PencilBridge Local Server",
-        nullptr);
-    if (!gTlsServerCertificate)
-    {
-        CertCloseStore(gTlsCertificateStore, 0);
-        gTlsCertificateStore = nullptr;
-        return false;
-    }
-
-    SCHANNEL_CRED credential{};
-    credential.dwVersion = SCHANNEL_CRED_VERSION;
-    credential.cCreds = 1;
-    credential.paCred = &gTlsServerCertificate;
-    credential.dwFlags =
-        SCH_CRED_NO_DEFAULT_CREDS |
-        SCH_CRED_NO_SYSTEM_MAPPER;
-
-    TimeStamp expiry{};
-    const SECURITY_STATUS status =
-        AcquireCredentialsHandleW(
-            nullptr,
-            const_cast<wchar_t*>(UNISP_NAME_W),
-            SECPKG_CRED_INBOUND,
-            nullptr,
-            &credential,
-            nullptr,
-            nullptr,
-            &gTlsCredentials,
-            &expiry);
-
-    if (status != SEC_E_OK)
-    {
-        CertFreeCertificateContext(gTlsServerCertificate);
-        gTlsServerCertificate = nullptr;
-        CertCloseStore(gTlsCertificateStore, 0);
-        gTlsCertificateStore = nullptr;
-        return false;
-    }
-
-    gTlsCredentialsValid = true;
-    return true;
-}
-
-void ShutdownTlsCredentials()
-{
-    {
-        std::lock_guard lock(gTlsConnectionsMutex);
-        gTlsConnections.clear();
-    }
-
-    if (gTlsCredentialsValid)
-    {
-        FreeCredentialsHandle(&gTlsCredentials);
-        gTlsCredentialsValid = false;
-    }
-
-    if (gTlsServerCertificate)
-    {
-        CertFreeCertificateContext(gTlsServerCertificate);
-        gTlsServerCertificate = nullptr;
-    }
-
-    if (gTlsCertificateStore)
-    {
-        CertCloseStore(gTlsCertificateStore, 0);
-        gTlsCertificateStore = nullptr;
-    }
-}
-
-bool AcceptTlsConnection(
-    SOCKET socket,
-    const std::shared_ptr<TlsConnection>& connection)
-{
-    if (!gTlsCredentialsValid || !connection)
-    {
-        return false;
-    }
-
-    constexpr DWORD requestFlags =
-        ASC_REQ_SEQUENCE_DETECT |
-        ASC_REQ_REPLAY_DETECT |
-        ASC_REQ_CONFIDENTIALITY |
-        ASC_REQ_EXTENDED_ERROR |
-        ASC_REQ_STREAM |
-        ASC_REQ_ALLOCATE_MEMORY;
-
-    std::vector<uint8_t> incoming;
-    incoming.reserve(32 * 1024);
-
-    while (gRunning.load())
-    {
-        if (incoming.empty())
-        {
-            std::array<uint8_t, 16 * 1024> buffer{};
-            const int received =
-                RawRecvSome(
-                    socket,
-                    reinterpret_cast<char*>(buffer.data()),
-                    static_cast<int>(buffer.size()));
-            if (received <= 0)
-            {
-                return false;
-            }
-            incoming.insert(
-                incoming.end(),
-                buffer.begin(),
-                buffer.begin() + received);
-        }
-
-        SecBuffer inputBuffers[2]{};
-        inputBuffers[0].BufferType = SECBUFFER_TOKEN;
-        inputBuffers[0].pvBuffer = incoming.data();
-        inputBuffers[0].cbBuffer =
-            static_cast<unsigned long>(incoming.size());
-        inputBuffers[1].BufferType = SECBUFFER_EMPTY;
-
-        SecBufferDesc inputDesc{};
-        inputDesc.ulVersion = SECBUFFER_VERSION;
-        inputDesc.cBuffers = 2;
-        inputDesc.pBuffers = inputBuffers;
-
-        SecBuffer outputBuffer{};
-        outputBuffer.BufferType = SECBUFFER_TOKEN;
-
-        SecBufferDesc outputDesc{};
-        outputDesc.ulVersion = SECBUFFER_VERSION;
-        outputDesc.cBuffers = 1;
-        outputDesc.pBuffers = &outputBuffer;
-
-        DWORD attributes = 0;
-        TimeStamp expiry{};
-
-        const SECURITY_STATUS status =
-            AcceptSecurityContext(
-                &gTlsCredentials,
-                connection->contextValid
-                    ? &connection->context
-                    : nullptr,
-                &inputDesc,
-                requestFlags,
-                SECURITY_NATIVE_DREP,
-                &connection->context,
-                &outputDesc,
-                &attributes,
-                &expiry);
-
-        if (outputBuffer.pvBuffer &&
-            outputBuffer.cbBuffer > 0)
-        {
-            const bool sent =
-                RawSendAll(
-                    socket,
-                    static_cast<const char*>(
-                        outputBuffer.pvBuffer),
-                    outputBuffer.cbBuffer);
-            FreeContextBuffer(outputBuffer.pvBuffer);
-            outputBuffer.pvBuffer = nullptr;
-
-            if (!sent)
-            {
-                return false;
-            }
-        }
-
-        if (status == SEC_E_INCOMPLETE_MESSAGE)
-        {
-            std::array<uint8_t, 16 * 1024> buffer{};
-            const int received =
-                RawRecvSome(
-                    socket,
-                    reinterpret_cast<char*>(buffer.data()),
-                    static_cast<int>(buffer.size()));
-            if (received <= 0)
-            {
-                return false;
-            }
-            incoming.insert(
-                incoming.end(),
-                buffer.begin(),
-                buffer.begin() + received);
-            continue;
-        }
-
-        if (status != SEC_E_OK &&
-            status != SEC_I_CONTINUE_NEEDED)
-        {
-            if (connection->contextValid)
-            {
-                DeleteSecurityContext(
-                    &connection->context);
-                connection->contextValid = false;
-            }
-            return false;
-        }
-
-        connection->contextValid = true;
-
-        size_t extraBytes = 0;
-        if (inputBuffers[1].BufferType ==
-            SECBUFFER_EXTRA)
-        {
-            extraBytes =
-                inputBuffers[1].cbBuffer;
-        }
-
-        if (extraBytes > 0 &&
-            extraBytes <= incoming.size())
-        {
-            std::vector<uint8_t> extra(
-                incoming.end() -
-                    static_cast<std::ptrdiff_t>(
-                        extraBytes),
-                incoming.end());
-            incoming.swap(extra);
-        }
-        else
-        {
-            incoming.clear();
-        }
-
-        if (status == SEC_I_CONTINUE_NEEDED)
-        {
-            continue;
-        }
-
-        if (QueryContextAttributesW(
-                &connection->context,
-                SECPKG_ATTR_STREAM_SIZES,
-                &connection->streamSizes) != SEC_E_OK)
-        {
-            return false;
-        }
-
-        connection->encryptedPending =
-            std::move(incoming);
-        return true;
-    }
-
-    return false;
-}
-
-bool TlsSendAll(
-    const std::shared_ptr<TlsConnection>& connection,
-    SOCKET socket,
-    const char* data,
-    size_t size)
-{
-    if (!connection ||
-        !connection->contextValid)
-    {
-        return false;
-    }
-
-    std::lock_guard lock(connection->sendMutex);
-
-    size_t sent = 0;
-    while (sent < size)
-    {
-        const size_t maxMessage =
-            std::max<size_t>(
-                1,
-                connection->streamSizes.cbMaximumMessage);
-        const size_t chunkSize =
-            std::min(size - sent, maxMessage);
-
-        std::vector<uint8_t> packet(
-            static_cast<size_t>(
-                connection->streamSizes.cbHeader) +
-            chunkSize +
-            static_cast<size_t>(
-                connection->streamSizes.cbTrailer));
-
-        uint8_t* dataStart =
-            packet.data() +
-            connection->streamSizes.cbHeader;
-        std::memcpy(
-            dataStart,
-            data + sent,
-            chunkSize);
-
-        SecBuffer buffers[4]{};
-        buffers[0].BufferType = SECBUFFER_STREAM_HEADER;
-        buffers[0].pvBuffer = packet.data();
-        buffers[0].cbBuffer =
-            connection->streamSizes.cbHeader;
-
-        buffers[1].BufferType = SECBUFFER_DATA;
-        buffers[1].pvBuffer = dataStart;
-        buffers[1].cbBuffer =
-            static_cast<unsigned long>(chunkSize);
-
-        buffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
-        buffers[2].pvBuffer =
-            dataStart + chunkSize;
-        buffers[2].cbBuffer =
-            connection->streamSizes.cbTrailer;
-
-        buffers[3].BufferType = SECBUFFER_EMPTY;
-
-        SecBufferDesc desc{};
-        desc.ulVersion = SECBUFFER_VERSION;
-        desc.cBuffers = 4;
-        desc.pBuffers = buffers;
-
-        if (EncryptMessage(
-                &connection->context,
-                0,
-                &desc,
-                0) != SEC_E_OK)
-        {
-            return false;
-        }
-
-        const size_t encryptedSize =
-            static_cast<size_t>(
-                buffers[0].cbBuffer) +
-            static_cast<size_t>(
-                buffers[1].cbBuffer) +
-            static_cast<size_t>(
-                buffers[2].cbBuffer);
-
-        if (!RawSendAll(
-                socket,
-                reinterpret_cast<const char*>(
-                    packet.data()),
-                encryptedSize))
-        {
-            return false;
-        }
-
-        sent += chunkSize;
-    }
-
-    return true;
-}
-
-int TlsRecvSome(
-    const std::shared_ptr<TlsConnection>& connection,
-    SOCKET socket,
-    char* output,
-    int outputSize)
-{
-    if (!connection ||
-        !connection->contextValid ||
-        outputSize <= 0)
-    {
-        return -1;
-    }
-
-    std::lock_guard lock(connection->recvMutex);
-
-    auto copyPlain = [&]() -> int
-    {
-        if (connection->plainPending.empty())
-        {
-            return 0;
-        }
-
-        const size_t count =
-            std::min<size_t>(
-                connection->plainPending.size(),
-                static_cast<size_t>(outputSize));
-        std::memcpy(
-            output,
-            connection->plainPending.data(),
-            count);
-        connection->plainPending.erase(
-            connection->plainPending.begin(),
-            connection->plainPending.begin() +
-                static_cast<std::ptrdiff_t>(count));
-        return static_cast<int>(count);
-    };
-
-    if (const int copied = copyPlain();
-        copied > 0)
-    {
-        return copied;
-    }
-
-    while (gRunning.load())
-    {
-        if (connection->encryptedPending.empty())
-        {
-            std::array<uint8_t, 16 * 1024> buffer{};
-            const int received =
-                RawRecvSome(
-                    socket,
-                    reinterpret_cast<char*>(buffer.data()),
-                    static_cast<int>(buffer.size()));
-            if (received <= 0)
-            {
-                return received;
-            }
-            connection->encryptedPending.insert(
-                connection->encryptedPending.end(),
-                buffer.begin(),
-                buffer.begin() + received);
-        }
-
-        SecBuffer buffers[4]{};
-        buffers[0].BufferType = SECBUFFER_DATA;
-        buffers[0].pvBuffer =
-            connection->encryptedPending.data();
-        buffers[0].cbBuffer =
-            static_cast<unsigned long>(
-                connection->encryptedPending.size());
-        for (int i = 1; i < 4; ++i)
-        {
-            buffers[i].BufferType =
-                SECBUFFER_EMPTY;
-        }
-
-        SecBufferDesc desc{};
-        desc.ulVersion = SECBUFFER_VERSION;
-        desc.cBuffers = 4;
-        desc.pBuffers = buffers;
-
-        const SECURITY_STATUS status =
-            DecryptMessage(
-                &connection->context,
-                &desc,
-                0,
-                nullptr);
-
-        if (status == SEC_E_INCOMPLETE_MESSAGE)
-        {
-            std::array<uint8_t, 16 * 1024> buffer{};
-            const int received =
-                RawRecvSome(
-                    socket,
-                    reinterpret_cast<char*>(buffer.data()),
-                    static_cast<int>(buffer.size()));
-            if (received <= 0)
-            {
-                return received;
-            }
-            connection->encryptedPending.insert(
-                connection->encryptedPending.end(),
-                buffer.begin(),
-                buffer.begin() + received);
-            continue;
-        }
-
-        if (status == SEC_I_CONTEXT_EXPIRED)
-        {
-            return 0;
-        }
-
-        if (status != SEC_E_OK)
-        {
-            return -1;
-        }
-
-        std::vector<uint8_t> plaintext;
-        std::vector<uint8_t> extra;
-
-        for (SecBuffer& buffer : buffers)
-        {
-            if (buffer.BufferType == SECBUFFER_DATA &&
-                buffer.pvBuffer &&
-                buffer.cbBuffer > 0)
-            {
-                const auto* begin =
-                    static_cast<const uint8_t*>(
-                        buffer.pvBuffer);
-                plaintext.assign(
-                    begin,
-                    begin + buffer.cbBuffer);
-            }
-            else if (
-                buffer.BufferType == SECBUFFER_EXTRA &&
-                buffer.pvBuffer &&
-                buffer.cbBuffer > 0)
-            {
-                const auto* begin =
-                    static_cast<const uint8_t*>(
-                        buffer.pvBuffer);
-                extra.assign(
-                    begin,
-                    begin + buffer.cbBuffer);
-            }
-        }
-
-        connection->encryptedPending =
-            std::move(extra);
-        if (!plaintext.empty())
-        {
-            connection->plainPending =
-                std::move(plaintext);
-            return copyPlain();
-        }
-    }
-
-    return 0;
-}
-
-bool SendAll(SOCKET socket, const char* data, size_t size)
-{
-    if (auto tls = GetTlsConnection(socket))
-    {
-        return TlsSendAll(
-            tls,
-            socket,
-            data,
-            size);
-    }
-    return RawSendAll(socket, data, size);
-}
-
 bool SendAll(SOCKET socket, const std::string& data)
 {
-    return SendAll(
-        socket,
-        data.data(),
-        data.size());
-}
-
-int RecvSome(SOCKET socket, char* data, int size)
-{
-    if (auto tls = GetTlsConnection(socket))
-    {
-        return TlsRecvSome(
-            tls,
-            socket,
-            data,
-            size);
-    }
-    return RawRecvSome(socket, data, size);
+    return SendAll(socket, data.data(), data.size());
 }
 
 std::string Trim(std::string value)
@@ -1330,44 +714,35 @@ bool SendWebSocketFrame(SOCKET socket, uint8_t opcode, const std::string& payloa
 
 void SendWhiteboardStateToBrowser()
 {
-    const SOCKET socket = gWebSocketClient.load();
-    if (socket == INVALID_SOCKET)
     {
-        return;
+        std::lock_guard lock(gOutboundMutex);
+        gStatePending = true;
     }
-
-    const std::string state =
-        gWhiteboardActive.load(std::memory_order_relaxed)
-            ? "state,whiteboard,1"
-            : "state,whiteboard,0";
-
-    std::lock_guard lock(gWebSocketSendMutex);
-    SendWebSocketFrame(socket, 0x1, state);
+    gOutboundReady.notify_one();
 }
 
-
-void ReleaseCom(IUnknown*& value)
+// Each operation owns its COM apartment reference and WIC factory. No COM
+// interface is shared across the UI, network and outbound worker threads.
+struct WicScope
 {
-    if (value)
+    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* factory = nullptr;
+    WicScope()
     {
-        value->Release();
-        value = nullptr;
+        if (SUCCEEDED(com) || com == RPC_E_CHANGED_MODE)
+        {
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        }
     }
-}
-
-bool EnsureWicFactory()
-{
-    if (gWicFactory)
+    ~WicScope()
     {
-        return true;
+        if (factory) factory->Release();
+        if (SUCCEEDED(com)) CoUninitialize();
     }
-
-    return SUCCEEDED(CoCreateInstance(
-        CLSID_WICImagingFactory,
-        nullptr,
-        CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&gWicFactory)));
-}
+    WicScope(const WicScope&) = delete;
+    WicScope& operator=(const WicScope&) = delete;
+};
 
 HBITMAP CopyClipboardBitmap()
 {
@@ -1398,7 +773,8 @@ HBITMAP CopyClipboardBitmap()
 bool EncodeBitmapToPng(HBITMAP bitmap, std::vector<uint8_t>& png)
 {
     png.clear();
-    if (!bitmap || !EnsureWicFactory())
+    WicScope wic;
+    if (!bitmap || !wic.factory)
     {
         return false;
     }
@@ -1409,7 +785,7 @@ bool EncodeBitmapToPng(HBITMAP bitmap, std::vector<uint8_t>& png)
     IPropertyBag2* properties = nullptr;
     IStream* stream = nullptr;
 
-    HRESULT hr = gWicFactory->CreateBitmapFromHBITMAP(
+    HRESULT hr = wic.factory->CreateBitmapFromHBITMAP(
         bitmap,
         nullptr,
         WICBitmapIgnoreAlpha,
@@ -1421,7 +797,7 @@ bool EncodeBitmapToPng(HBITMAP bitmap, std::vector<uint8_t>& png)
     }
     if (SUCCEEDED(hr))
     {
-        hr = gWicFactory->CreateEncoder(
+        hr = wic.factory->CreateEncoder(
             GUID_ContainerFormatPng,
             nullptr,
             &encoder);
@@ -1519,7 +895,8 @@ bool CaptureClipboardPng(std::vector<uint8_t>& png)
 bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
 {
     dibOut = nullptr;
-    if (!png || pngSize == 0 || pngSize > static_cast<size_t>(MAXDWORD) || !EnsureWicFactory())
+    WicScope wic;
+    if (!png || pngSize == 0 || pngSize > 32u * 1024u * 1024u || !wic.factory)
     {
         return false;
     }
@@ -1529,7 +906,7 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
     IWICBitmapFrameDecode* frame = nullptr;
     IWICFormatConverter* converter = nullptr;
 
-    HRESULT hr = gWicFactory->CreateStream(&stream);
+    HRESULT hr = wic.factory->CreateStream(&stream);
     if (SUCCEEDED(hr))
     {
         hr = stream->InitializeFromMemory(
@@ -1538,7 +915,7 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
     }
     if (SUCCEEDED(hr))
     {
-        hr = gWicFactory->CreateDecoderFromStream(
+        hr = wic.factory->CreateDecoderFromStream(
             stream,
             nullptr,
             WICDecodeMetadataCacheOnLoad,
@@ -1550,7 +927,7 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
     }
     if (SUCCEEDED(hr))
     {
-        hr = gWicFactory->CreateFormatConverter(&converter);
+        hr = wic.factory->CreateFormatConverter(&converter);
     }
     if (SUCCEEDED(hr))
     {
@@ -1570,7 +947,9 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
         hr = converter->GetSize(&width, &height);
     }
 
-    const size_t stride = static_cast<size_t>(width) * 4;
+    if (SUCCEEDED(hr) && (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+        static_cast<uint64_t>(width) * height > 64ull * 1024 * 1024)) hr = E_INVALIDARG;
+    const size_t stride = SUCCEEDED(hr) ? static_cast<size_t>(width) * 4 : 0;
     const size_t pixelBytes = stride * static_cast<size_t>(height);
     const size_t totalBytes = sizeof(BITMAPV5HEADER) + pixelBytes;
 
@@ -1701,41 +1080,85 @@ bool PutPngOnClipboard(const uint8_t* png, size_t pngSize)
     return dibSet || pngSet;
 }
 
-bool SendPngToIpad(const std::vector<uint8_t>& png)
-{
-    const SOCKET socket = gWebSocketClient.load();
-    if (socket == INVALID_SOCKET || png.empty())
-    {
-        return false;
-    }
-
-    std::lock_guard lock(gWebSocketSendMutex);
-    return SendWebSocketFrameBytes(
-        socket,
-        0x2,
-        png.data(),
-        png.size());
-}
-
 void SendClipboardToIpad()
 {
-    std::vector<uint8_t> png;
-    if (!CaptureClipboardPng(png))
+    if (gWebSocketClient.load() == INVALID_SOCKET)
+    {
+        PostStatus(L"No connected iPad.");
+        return;
+    }
+    const uint64_t session = gSessionGeneration.load();
+    HBITMAP bitmap = CopyClipboardBitmap();
+    if (!bitmap)
     {
         PostStatus(L"Clipboard does not contain a bitmap image.");
         return;
     }
-
-    if (!SendPngToIpad(png))
     {
-        PostStatus(L"Could not send clipboard image. Is the iPad connected?");
-        return;
+        std::lock_guard lock(gOutboundMutex);
+        if (gPendingClipboard) DeleteObject(gPendingClipboard);
+        gPendingClipboard = bitmap;
+        gPendingClipboardSession = session;
     }
+    gOutboundReady.notify_one();
+}
 
-    PostStatus(
-        L"Sent clipboard image to iPad for markup (" +
-        std::to_wstring(png.size() / 1024) +
-        L" KB).");
+void OutboundMain()
+{
+    for (;;)
+    {
+        HBITMAP bitmap = nullptr;
+        uint64_t session = 0;
+        bool state = false;
+        {
+            std::unique_lock lock(gOutboundMutex);
+            gOutboundReady.wait(lock, [] {
+                return !gRunning.load() || gPendingClipboard || gStatePending;
+            });
+            if (!gRunning.load())
+            {
+                if (gPendingClipboard) DeleteObject(gPendingClipboard);
+                gPendingClipboard = nullptr;
+                return;
+            }
+            bitmap = gPendingClipboard;
+            gPendingClipboard = nullptr;
+            session = gPendingClipboardSession;
+            state = gStatePending;
+            gStatePending = false;
+        }
+        if (state)
+        {
+            std::lock_guard lock(gWebSocketSendMutex);
+            const SOCKET socket = gWebSocketClient.load();
+            if (socket != INVALID_SOCKET)
+            {
+                SendWebSocketFrame(socket, 0x1, gWhiteboardActive.load() ?
+                    "state,whiteboard,1" : "state,whiteboard,0");
+                SendWebSocketFrame(socket, 0x1, "state,mapping," +
+                    std::to_string(gMappingWidth.load()) + "," +
+                    std::to_string(gMappingHeight.load()));
+            }
+        }
+        if (!bitmap) continue;
+        std::vector<uint8_t> png;
+        const bool encoded = EncodeBitmapToPng(bitmap, png);
+        DeleteObject(bitmap);
+        if (!encoded)
+        {
+            PostStatus(L"Could not encode clipboard image.");
+            continue;
+        }
+        std::lock_guard lock(gWebSocketSendMutex);
+        const SOCKET socket = gWebSocketClient.load();
+        if (socket != INVALID_SOCKET && session == gSessionGeneration.load())
+        {
+            if (SendWebSocketFrameBytes(socket, 0x2, png.data(), png.size()))
+                PostStatus(L"Clipboard image sent to iPad for markup.");
+            else
+                shutdown(socket, SD_BOTH);
+        }
+    }
 }
 
 HWND TopLevelWindowAtPoint(POINT point)
@@ -2147,6 +1570,22 @@ void InjectPen(const InputEvent& event, POINT point, HWND target)
 
     if (event.phase == 'h')
     {
+        if (!gPenDown && (gScreenRectActive.load() || PointBelongsToTarget(point, target)))
+        {
+            if (InjectPenPacket(point, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE,
+                    0, event.tiltX, event.tiltY))
+                gPenInRange = true;
+        }
+        return;
+    }
+    if (event.phase == 'l')
+    {
+        if (!gPenDown && gPenInRange)
+        {
+            InjectPenPacket(gLastPenScreenPoint, POINTER_FLAG_UP, 0,
+                gLastPenTiltX, gLastPenTiltY);
+            gPenInRange = false;
+        }
         return;
     }
 
@@ -2294,6 +1733,7 @@ void SendKeyboardShortcut(WORD key)
     if (!screenRectMode)
     {
         ActivateTargetWindow(target);
+        if (GetAncestor(GetForegroundWindow(), GA_ROOT) != target) return;
     }
 
     std::array<INPUT, 4> inputs{};
@@ -2333,6 +1773,7 @@ void SendCtrlWheelZoom(int steps, double normalizedX, double normalizedY)
     if (!gScreenRectActive.load(std::memory_order_relaxed))
     {
         ActivateTargetWindow(target);
+        if (!PointBelongsToTarget(point, target)) return;
     }
 
     SetCursorPos(point.x, point.y);
@@ -2445,6 +1886,11 @@ bool ProcessCommandMessage(std::string_view message)
         return true;
     }
 
+    if (message == "cmd,release")
+    {
+        ReleaseActiveInputState();
+        return true;
+    }
     if (message == "cmd,undo")
     {
         SendKeyboardShortcut('Z');
@@ -2482,7 +1928,7 @@ bool ProcessCommandMessage(std::string_view message)
     }
     if (message == "cmd,whiteboard,clip")
     {
-        ClipWhiteboardToClipboard();
+        PostMessageW(gMainWindow, WM_APP_CLIP_WHITEBOARD, 0, 0);
         return true;
     }
 
@@ -2671,6 +2117,7 @@ void InjectGestureTouch(const InputEvent& event, POINT point, HWND target)
         !gScreenRectActive.load(std::memory_order_relaxed))
     {
         ActivateTargetWindow(target);
+        if (!PointBelongsToTarget(point, target)) return;
     }
 
     GestureTouchState* changed = nullptr;
@@ -2750,6 +2197,11 @@ void DrawWhiteboardInput(const InputEvent& event)
     }
 
     std::lock_guard lock(gWhiteboardMutex);
+    if (gWhiteboardSegments.size() >= kMaxWhiteboardSegments)
+    {
+        gWhiteboardStrokeActive = false;
+        return;
+    }
 
     const int baseSize =
         gWhiteboardBrushSize.load(std::memory_order_relaxed);
@@ -2810,18 +2262,12 @@ void DrawWhiteboardInput(const InputEvent& event)
         gWhiteboardStrokeActive = false;
     }
 
-    if (gWhiteboardWindow)
-    {
-        RedrawWindow(
-            gWhiteboardWindow,
-            nullptr,
-            nullptr,
-            RDW_INVALIDATE | RDW_UPDATENOW);
-    }
+    // The UI timer presents new segments asynchronously; never repaint under the lock.
 }
 
 void ProcessInputMessage(const std::string& message)
 {
+    std::lock_guard lock(gInputMutex);
     if (ProcessCommandMessage(message))
     {
         return;
@@ -2848,11 +2294,13 @@ void ProcessInputMessage(const std::string& message)
 
     POINT point{};
     HWND target = nullptr;
+    const bool ending = event.phase == 'u' || event.phase == 'c' || event.phase == 'l';
 
     if (event.device == 'p')
     {
         if (!MapPenToTarget(event, point, target))
         {
+            if (ending) ReleaseActiveInputState();
             return;
         }
         InjectPen(event, point, target);
@@ -2861,6 +2309,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapToTarget(event.x, event.y, point, target))
         {
+            if (ending) ReleaseActiveInputState();
             return;
         }
         InjectTouchMouse(event, point, target);
@@ -2869,6 +2318,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapToTarget(event.x, event.y, point, target))
         {
+            if (ending) ReleaseActiveInputState();
             return;
         }
         InjectGestureTouch(event, point, target);
@@ -2888,9 +2338,9 @@ void ReleaseActiveInputState()
 
     ReleaseGestureTouches();
 
-    if (gPenDown && gPenDevice)
+    if (gPenInRange && gPenDevice)
     {
-        InjectPenPacket(
+        if (gPenDown) InjectPenPacket(
             gLastPenScreenPoint,
             POINTER_FLAG_UP | POINTER_FLAG_INRANGE,
             0,
@@ -2907,148 +2357,125 @@ void ReleaseActiveInputState()
     gPenDown = false;
     gPenInRange = false;
     gPenTargetGeometry.valid = false;
+    {
+        std::lock_guard inkLock(gWhiteboardMutex);
+        gWhiteboardStrokeActive = false;
+    }
 }
 
 void WebSocketLoop(SOCKET socket)
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
-    const SOCKET previous = gWebSocketClient.exchange(socket);
-    if (previous != INVALID_SOCKET && previous != socket)
     {
-        shutdown(previous, SD_BOTH);
+        std::lock_guard lock(gSessionMutex);
+        const SOCKET previous = gWebSocketClient.exchange(socket);
+        ++gSessionGeneration;
+        if (previous != INVALID_SOCKET && previous != socket)
+            shutdown(previous, SD_BOTH);
         ReleaseActiveInputState();
-        PostStatus(L"New browser connection took over the active session.");
     }
-    else
-    {
-        PostStatus(L"iPad/browser connected. Input is live.");
-    }
-
+    PostStatus(L"Browser connected. Input is live.");
     SendWhiteboardStateToBrowser();
 
+    std::string message;
+    uint8_t messageOpcode = 0;
+    constexpr size_t kTextLimit = 4096;
+    constexpr size_t kImageLimit = 32u * 1024u * 1024u;
     while (gRunning.load() && gWebSocketClient.load() == socket)
     {
         uint8_t header[2]{};
-        if (!RecvExact(socket, header, sizeof(header)))
-        {
+        if (!RecvExact(socket, header, 2)) break;
+        const bool final = (header[0] & 0x80) != 0;
+        const uint8_t opcode = header[0] & 0x0f;
+        const bool control = opcode >= 8;
+        if ((header[0] & 0x70) || !(header[1] & 0x80) ||
+            (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10))
             break;
-        }
-
-        const uint8_t opcode = static_cast<uint8_t>(header[0] & 0x0F);
-        const bool masked = (header[1] & 0x80) != 0;
-        uint64_t length = header[1] & 0x7F;
-
+        uint64_t length = header[1] & 0x7f;
+        if (control && (!final || length > 125)) break;
         if (length == 126)
         {
             uint8_t extended[2]{};
-            if (!RecvExact(socket, extended, sizeof(extended)))
-            {
-                break;
-            }
+            if (!RecvExact(socket, extended, 2)) break;
             length = (static_cast<uint64_t>(extended[0]) << 8) | extended[1];
+            if (length < 126) break;
         }
         else if (length == 127)
         {
             uint8_t extended[8]{};
-            if (!RecvExact(socket, extended, sizeof(extended)))
-            {
-                break;
-            }
-
+            if (!RecvExact(socket, extended, 8) || (extended[0] & 0x80)) break;
             length = 0;
-            for (uint8_t byte : extended)
-            {
-                length = (length << 8) | byte;
-            }
+            for (uint8_t byte : extended) length = (length << 8) | byte;
+            if (length < 65536) break;
         }
-
-        if (length > 32ull * 1024ull * 1024ull)
+        if (!control)
         {
-            break;
+            if (opcode == 0 && messageOpcode == 0) break;
+            if (opcode != 0 && messageOpcode != 0) break;
+            if (opcode != 0) messageOpcode = opcode;
+            const size_t limit = messageOpcode == 1 ? kTextLimit : kImageLimit;
+            if (length > limit || message.size() > limit - static_cast<size_t>(length)) break;
         }
-
         uint8_t mask[4]{};
-        if (masked && !RecvExact(socket, mask, sizeof(mask)))
-        {
-            break;
-        }
-
+        if (!RecvExact(socket, mask, 4)) break;
         std::string payload(static_cast<size_t>(length), '\0');
-        if (length > 0 && !RecvExact(socket, reinterpret_cast<uint8_t*>(payload.data()), static_cast<size_t>(length)))
-        {
-            break;
-        }
+        if (!payload.empty() && !RecvExact(socket, reinterpret_cast<uint8_t*>(payload.data()), payload.size())) break;
+        for (size_t i = 0; i < payload.size(); ++i)
+            payload[i] = static_cast<char>(static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
 
-        if (masked)
+        if (control)
         {
-            for (size_t i = 0; i < payload.size(); ++i)
+            if (opcode == 8 || opcode == 9)
             {
-                payload[i] = static_cast<char>(
-                    static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
-            }
-        }
-
-        if (gWebSocketClient.load() != socket)
-        {
-            break;
-        }
-
-        if (opcode == 0x8)
-        {
-            {
-                std::lock_guard lock(gWebSocketSendMutex);
-                SendWebSocketFrame(socket, 0x8, {});
-            }
-            break;
-        }
-        if (opcode == 0x9)
-        {
-            {
-                std::lock_guard lock(gWebSocketSendMutex);
-                if (!SendWebSocketFrame(socket, 0xA, payload))
-                {
-                    break;
-                }
+                if (opcode == 8 && payload.size() == 1) break;
+                std::lock_guard sendLock(gWebSocketSendMutex);
+                if (!SendWebSocketFrame(socket, opcode == 8 ? 8 : 10, payload) || opcode == 8) break;
             }
             continue;
         }
-        if (opcode == 0x1)
+        message += payload;
+        if (!final) continue;
         {
-            ProcessInputMessage(payload);
-        }
-        else if (opcode == 0x2)
-        {
-            if (PutPngOnClipboard(
-                    reinterpret_cast<const uint8_t*>(payload.data()),
-                    payload.size()))
+            std::lock_guard sessionLock(gSessionMutex);
+            if (!gRunning.load() || gWebSocketClient.load() != socket) break;
+            if (messageOpcode == 1)
             {
-                PostStatus(L"Marked-up image copied back to the Windows clipboard.");
+                if (message.starts_with("ping,"))
+                {
+                    std::lock_guard sendLock(gWebSocketSendMutex);
+                    if (!SendWebSocketFrame(socket, 1, "pong," + message.substr(5))) break;
+                }
+                else ProcessInputMessage(message);
             }
             else
             {
-                PostStatus(L"Could not decode the marked-up PNG from iPad.");
+                const bool ok = PutPngOnClipboard(reinterpret_cast<const uint8_t*>(message.data()), message.size());
+                PostStatus(ok ? L"Marked-up image copied to Windows clipboard." : L"Could not decode marked-up image.");
             }
         }
+        message.clear();
+        messageOpcode = 0;
     }
-
-    SOCKET expected = socket;
-    if (gWebSocketClient.compare_exchange_strong(
-            expected,
-            INVALID_SOCKET))
     {
-        ReleaseActiveInputState();
-        PostStatus(L"Client disconnected. Waiting for iPad/browser...");
+        std::lock_guard lock(gSessionMutex);
+        if (gWebSocketClient.load() == socket)
+        {
+            gWebSocketClient.store(INVALID_SOCKET);
+            ++gSessionGeneration;
+            ReleaseActiveInputState();
+            PostStatus(L"Client disconnected. Waiting for browser...");
+        }
     }
 }
 
 bool ReadHttpRequest(SOCKET socket, std::string& request)
 {
     request.clear();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     std::array<char, 2048> buffer{};
 
     while (request.find("\r\n\r\n") == std::string::npos)
     {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         const int received =
             RecvSome(
                 socket,
@@ -3085,23 +2512,9 @@ void SendHttp(SOCKET socket, std::string_view status, std::string_view contentTy
 
 void HandleClient(SOCKET socket)
 {
-    RegisterOpenClientSocket(socket);
-
-    auto tls =
-        std::make_shared<TlsConnection>();
-    if (!AcceptTlsConnection(socket, tls))
-    {
-        UnregisterOpenClientSocket(socket);
-        shutdown(socket, SD_BOTH);
-        closesocket(socket);
-        return;
-    }
-    RegisterTlsConnection(socket, tls);
-
     std::string request;
     if (!ReadHttpRequest(socket, request))
     {
-        UnregisterTlsConnection(socket);
         UnregisterOpenClientSocket(socket);
         closesocket(socket);
         return;
@@ -3117,7 +2530,13 @@ void HandleClient(SOCKET socket)
     if (method == "GET" && path == "/ws" && upgrade == "websocket")
     {
         const std::string key = GetHeaderValue(request, "Sec-WebSocket-Key");
-        const std::string accept = MakeWebSocketAccept(key);
+        DWORD keyBytes = 0;
+        const bool validKey = CryptStringToBinaryA(key.c_str(), static_cast<DWORD>(key.size()),
+            CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, nullptr, &keyBytes, nullptr, nullptr) && keyBytes == 16;
+        const std::string accept = validKey && version == "HTTP/1.1" &&
+            GetHeaderValue(request, "Sec-WebSocket-Version") == "13" &&
+            ToLower(GetHeaderValue(request, "Connection")).find("upgrade") != std::string::npos
+            ? MakeWebSocketAccept(key) : std::string{};
         if (accept.empty())
         {
             SendHttp(socket, "400 Bad Request", "text/plain; charset=utf-8", "Bad WebSocket handshake");
@@ -3131,6 +2550,9 @@ void HandleClient(SOCKET socket)
                      << "Sec-WebSocket-Accept: " << accept << "\r\n\r\n";
             if (SendAll(socket, response.str()))
             {
+                const DWORD idleTimeout = 20000;
+                setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
+                    reinterpret_cast<const char*>(&idleTimeout), sizeof(idleTimeout));
                 WebSocketLoop(socket);
             }
         }
@@ -3148,417 +2570,96 @@ void HandleClient(SOCKET socket)
         SendHttp(socket, "404 Not Found", "text/plain; charset=utf-8", "Not found");
     }
 
-    UnregisterTlsConnection(socket);
-    UnregisterOpenClientSocket(socket);
     shutdown(socket, SD_BOTH);
-    closesocket(socket);
-}
-
-std::string ReadFileBytes(const std::string& path)
-{
-    std::ifstream file(
-        path,
-        std::ios::binary);
-    if (!file)
-    {
-        return {};
-    }
-
-    return std::string(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>());
-}
-
-void SendRawHttp(
-    SOCKET socket,
-    std::string_view status,
-    std::string_view contentType,
-    std::string_view body,
-    std::string_view extraHeaders = {})
-{
-    std::ostringstream headers;
-    headers
-        << "HTTP/1.1 " << status << "\r\n"
-        << "Content-Type: " << contentType << "\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Cache-Control: no-store\r\n";
-    if (!extraHeaders.empty())
-    {
-        headers << extraHeaders;
-    }
-    headers << "Connection: close\r\n\r\n";
-
-    const std::string headerText =
-        headers.str();
-    RawSendAll(
-        socket,
-        headerText.data(),
-        headerText.size());
-    RawSendAll(
-        socket,
-        body.data(),
-        body.size());
-}
-
-bool ReadRawHttpRequest(
-    SOCKET socket,
-    std::string& request)
-{
-    request.clear();
-    std::array<char, 2048> buffer{};
-
-    while (request.find("\r\n\r\n") ==
-           std::string::npos)
-    {
-        const int received =
-            RawRecvSome(
-                socket,
-                buffer.data(),
-                static_cast<int>(buffer.size()));
-        if (received <= 0)
-        {
-            return false;
-        }
-
-        request.append(
-            buffer.data(),
-            static_cast<size_t>(received));
-        if (request.size() > 16 * 1024)
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-void HandleBootstrapClient(
-    SOCKET socket,
-    const std::string& ip)
-{
-    RegisterOpenClientSocket(socket);
-
-    std::string request;
-    if (!ReadRawHttpRequest(socket, request))
-    {
-        UnregisterOpenClientSocket(socket);
-        closesocket(socket);
-        return;
-    }
-
-    std::istringstream firstLine(request);
-    std::string method;
-    std::string path;
-    std::string version;
-    firstLine >> method >> path >> version;
-
-    if (method == "GET" &&
-        path == "/PencilBridge-CA.mobileconfig")
-    {
-        const std::string profile =
-            ReadFileBytes(
-                "Saved/PencilBridge/TLS/"
-                "PencilBridge-CA.mobileconfig");
-
-        if (profile.empty())
-        {
-            SendRawHttp(
-                socket,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                "PencilBridge CA profile is missing. "
-                "Run Run.ps1 again.");
-        }
-        else
-        {
-            SendRawHttp(
-                socket,
-                "200 OK",
-                "application/x-apple-aspen-config",
-                profile,
-                "Content-Disposition: attachment; "
-                "filename=\"PencilBridge-CA.mobileconfig\"\r\n");
-        }
-    }
-    else if (method == "GET" &&
-             path == "/PencilBridge-CA.cer")
-    {
-        const std::string certificate =
-            ReadFileBytes(
-                "Saved/PencilBridge/TLS/"
-                "PencilBridge-CA.cer");
-
-        if (certificate.empty())
-        {
-            SendRawHttp(
-                socket,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                "PencilBridge CA certificate is missing.");
-        }
-        else
-        {
-            SendRawHttp(
-                socket,
-                "200 OK",
-                "application/x-x509-ca-cert",
-                certificate,
-                "Content-Disposition: attachment; "
-                "filename=\"PencilBridge-CA.cer\"\r\n");
-        }
-    }
-    else if (method == "GET" &&
-             (path == "/" ||
-              path == "/index.html"))
-    {
-        const std::string secureUrl =
-            "https://" + ip + ":8765";
-
-        const std::string page =
-            "<!doctype html>"
-            "<meta name=\"viewport\" "
-            "content=\"width=device-width,initial-scale=1\">"
-            "<meta name=\"color-scheme\" content=\"dark\">"
-            "<title>PencilBridge HTTPS Setup</title>"
-            "<style>"
-            "body{font:17px -apple-system,BlinkMacSystemFont,"
-            "sans-serif;background:#111318;color:#e8ebef;"
-            "max-width:720px;margin:0 auto;padding:28px 20px;"
-            "line-height:1.45}"
-            "a{display:block;background:#2a7fff;color:white;"
-            "padding:14px 16px;border-radius:10px;"
-            "text-decoration:none;margin:14px 0}"
-            "code{background:#222730;padding:2px 5px;"
-            "border-radius:4px}"
-            "li{margin:12px 0}"
-            "</style>"
-            "<h1>PencilBridge HTTPS setup</h1>"
-            "<p>This is a one-time setup for this PencilBridge CA.</p>"
-            "<ol>"
-            "<li><a href=\"/PencilBridge-CA.mobileconfig\">"
-            "Download PencilBridge CA profile</a>"
-            "<small>If Safari does not offer the profile, "
-            "<a href=\"/PencilBridge-CA.cer\">download the raw CA certificate</a>.</small>"
-            "</li>"
-            "<li>Open <b>Settings → General → "
-            "VPN &amp; Device Management</b>, select "
-            "<b>PencilBridge Local HTTPS</b>, and install it.</li>"
-            "<li>Open <b>Settings → General → About → "
-            "Certificate Trust Settings</b> and enable "
-            "<b>full trust</b> for <b>PencilBridge Local CA</b>.</li>"
-            "<li><a href=\"" +
-            secureUrl +
-            "\">Open secure PencilBridge</a></li>"
-            "</ol>"
-            "<p>After this, use <code>" +
-            secureUrl +
-            "</code>. Safari will treat PencilBridge as a "
-            "secure context and the real Screen Wake Lock API "
-            "can be used.</p>";
-
-        SendRawHttp(
-            socket,
-            "200 OK",
-            "text/html; charset=utf-8",
-            page);
-    }
-    else
-    {
-        SendRawHttp(
-            socket,
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            "Not found");
-    }
-
+    std::lock_guard lock(gWebSocketSendMutex);
     UnregisterOpenClientSocket(socket);
-    shutdown(socket, SD_BOTH);
     closesocket(socket);
-}
-
-void BootstrapServerMain()
-{
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
-    {
-        return;
-    }
-
-    SOCKET listenSocket =
-        socket(
-            AF_INET,
-            SOCK_STREAM,
-            IPPROTO_TCP);
-    if (listenSocket == INVALID_SOCKET)
-    {
-        WSACleanup();
-        return;
-    }
-
-    gBootstrapListenSocket.store(listenSocket);
-
-    BOOL reuse = TRUE;
-    setsockopt(
-        listenSocket,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        reinterpret_cast<const char*>(&reuse),
-        sizeof(reuse));
-
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr =
-        htonl(INADDR_ANY);
-    address.sin_port = htons(kBootstrapPort);
-
-    if (bind(
-            listenSocket,
-            reinterpret_cast<sockaddr*>(&address),
-            sizeof(address)) == SOCKET_ERROR ||
-        listen(listenSocket, 4) == SOCKET_ERROR)
-    {
-        closesocket(listenSocket);
-        gBootstrapListenSocket.store(
-            INVALID_SOCKET);
-        WSACleanup();
-        return;
-    }
-
-    const std::string ip = GetConfiguredServerIPv4();
-
-    while (gRunning.load())
-    {
-        SOCKET client =
-            accept(
-                listenSocket,
-                nullptr,
-                nullptr);
-        if (client == INVALID_SOCKET)
-        {
-            if (!gRunning.load())
-            {
-                break;
-            }
-            continue;
-        }
-
-        HandleBootstrapClient(client, ip);
-    }
-
-    const SOCKET current =
-        gBootstrapListenSocket.exchange(
-            INVALID_SOCKET);
-    if (current != INVALID_SOCKET)
-    {
-        closesocket(current);
-    }
-
-    WSACleanup();
 }
 
 void ServerMain()
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
         PostStatus(L"Winsock startup failed.");
         return;
     }
-
-    if (!InitializeTlsCredentials())
-    {
-        PostStatus(
-            L"HTTPS certificate missing. Run PencilBridge with Run.ps1.");
-        WSACleanup();
-        return;
-    }
-
-    SOCKET listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listenSocket == INVALID_SOCKET)
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET)
     {
         PostStatus(L"Could not create listening socket.");
-        ShutdownTlsCredentials();
         WSACleanup();
         return;
     }
-    gListenSocket.store(listenSocket);
-
-    BOOL reuse = TRUE;
-    setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
+    BOOL exclusive = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(kPort);
-
-    if (bind(listenSocket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
-        listen(listenSocket, 4) == SOCKET_ERROR)
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
+        listen(listener, 8) == SOCKET_ERROR)
     {
-        PostStatus(L"Could not listen on HTTPS port 8765. Is another PencilBridge running?");
-        closesocket(listenSocket);
-        gListenSocket.store(INVALID_SOCKET);
-        ShutdownTlsCredentials();
+        PostStatus(L"Could not listen on HTTP port 8765.");
+        closesocket(listener);
         WSACleanup();
         return;
     }
-
-    const std::string ip = GetConfiguredServerIPv4();
-    const std::wstring ready =
-        L"HTTPS ready: https://" +
-        std::wstring(ip.begin(), ip.end()) +
-        L":8765  |  first-time iPad setup: http://" +
-        std::wstring(ip.begin(), ip.end()) +
-        L":8764";
-    PostStatus(ready);
-
-    std::vector<std::thread> clientThreads;
-
+    gListenSocket.store(listener);
+    const std::string ip = GetLocalIPv4();
+    PostStatus(L"Ready: http://" + std::wstring(ip.begin(), ip.end()) + L":8765 (trusted LAN only)");
+    struct ClientWorker
+    {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<ClientWorker> workers;
+    workers.reserve(8);
     while (gRunning.load())
     {
-        SOCKET client = accept(listenSocket, nullptr, nullptr);
-        if (client != INVALID_SOCKET)
+        SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET) break;
+        for (auto it = workers.begin(); it != workers.end();)
         {
-            BOOL noDelay = TRUE;
-            setsockopt(
-                client,
-                IPPROTO_TCP,
-                TCP_NODELAY,
-                reinterpret_cast<const char*>(&noDelay),
-                sizeof(noDelay));
-        }
-
-        if (client == INVALID_SOCKET)
-        {
-            if (!gRunning.load())
+            if (it->done->load())
             {
-                break;
+                it->thread.join();
+                it = workers.erase(it);
             }
+            else ++it;
+        }
+        if (!gRunning.load() || workers.size() >= 8)
+        {
+            closesocket(client);
             continue;
         }
-
-        clientThreads.emplace_back(HandleClient, client);
-    }
-
-    ShutdownOpenClientSockets();
-    for (std::thread& clientThread : clientThreads)
-    {
-        if (clientThread.joinable())
+        BOOL noDelay = TRUE;
+        DWORD readTimeout = 5000, writeTimeout = 2000;
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&readTimeout), sizeof(readTimeout));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&writeTimeout), sizeof(writeTimeout));
+        RegisterOpenClientSocket(client);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        try
         {
-            clientThread.join();
+            workers.push_back({std::thread([client, done] {
+                HandleClient(client);
+                done->store(true);
+            }), done});
+        }
+        catch (...)
+        {
+            UnregisterOpenClientSocket(client);
+            closesocket(client);
         }
     }
-
+    ShutdownOpenClientSockets();
+    for (auto& worker : workers) worker.thread.join();
     const SOCKET current = gListenSocket.exchange(INVALID_SOCKET);
-    if (current != INVALID_SOCKET)
-    {
-        closesocket(current);
-    }
-    ShutdownTlsCredentials();
+    if (current != INVALID_SOCKET) closesocket(current);
     WSACleanup();
 }
-
 
 LRESULT CALLBACK WhiteboardProc(
     HWND hwnd,
@@ -3627,7 +2728,7 @@ LRESULT CALLBACK WhiteboardProc(
             if (x1 == x2 && y1 == y2)
             {
                 HGDIOBJ oldBrush =
-                    SelectObject(dc, CreateSolidBrush(RGB(255, 70, 60)));
+                    SelectObject(dc, CreateSolidBrush(segment.color));
                 Ellipse(
                     dc,
                     x1 - segment.width / 2,
@@ -3732,8 +2833,17 @@ void UpdateWhiteboardOverlay()
 
 void SetWhiteboardActive(bool active)
 {
-    gWhiteboardActive.store(active, std::memory_order_release);
-    gWhiteboardStrokeActive = false;
+    {
+        std::lock_guard lock(gInputMutex);
+        ReleaseActiveInputState();
+        gWhiteboardActive.store(active, std::memory_order_release);
+    }
+    if (GetCurrentThreadId() != gUiThreadId)
+    {
+        PostMessageW(gMainWindow, WM_APP_WHITEBOARD, 0, 0);
+        SendWhiteboardStateToBrowser();
+        return;
+    }
 
     if (gWhiteboardToggle)
     {
@@ -3767,13 +2877,11 @@ void ClearWhiteboardInk()
     {
         std::lock_guard lock(gWhiteboardMutex);
         gWhiteboardSegments.clear();
+        ++gWhiteboardClearGeneration;
         gWhiteboardStrokeActive = false;
     }
 
-    if (gWhiteboardWindow)
-    {
-        InvalidateRect(gWhiteboardWindow, nullptr, FALSE);
-    }
+    PostMessageW(gMainWindow, WM_APP_WHITEBOARD, 0, 0);
     PostStatus(L"Whiteboard ink cleared.");
 }
 
@@ -3845,7 +2953,7 @@ HBITMAP CaptureMappingBitmap(const RECT& mapping)
                 HGDIOBJ oldBrush =
                     SelectObject(
                         memoryDc,
-                        CreateSolidBrush(RGB(255, 70, 60)));
+                        CreateSolidBrush(segment.color));
                 Ellipse(
                     memoryDc,
                     x1 - segment.width / 2,
@@ -3996,6 +3104,8 @@ void DestroyZoneOutline()
 
 void ClearZone()
 {
+    std::lock_guard lock(gInputMutex);
+    ReleaseActiveInputState();
     gScreenRectActive.store(false, std::memory_order_relaxed);
     gScreenRectLeft.store(0, std::memory_order_relaxed);
     gScreenRectTop.store(0, std::memory_order_relaxed);
@@ -4193,6 +3303,8 @@ void UpdateZoneOutline()
 
 void CompleteZoneSelection(HWND hwnd)
 {
+    std::lock_guard lock(gInputMutex);
+    ReleaseActiveInputState();
     RECT client{};
     GetClientRect(hwnd, &client);
     const int width = client.right - client.left;
@@ -4517,29 +3629,13 @@ void BeginScreenRectSelection()
 void StopServer()
 {
     gRunning.store(false);
-
-    const SOCKET activeWebSocket = gWebSocketClient.exchange(INVALID_SOCKET);
-    if (activeWebSocket != INVALID_SOCKET)
-    {
-        shutdown(activeWebSocket, SD_BOTH);
-    }
-
-    ReleaseActiveInputState();
+    gOutboundReady.notify_all();
     ShutdownOpenClientSockets();
-
     const SOCKET listener = gListenSocket.exchange(INVALID_SOCKET);
     if (listener != INVALID_SOCKET)
     {
         shutdown(listener, SD_BOTH);
         closesocket(listener);
-    }
-
-    const SOCKET bootstrap =
-        gBootstrapListenSocket.exchange(INVALID_SOCKET);
-    if (bootstrap != INVALID_SOCKET)
-    {
-        shutdown(bootstrap, SD_BOTH);
-        closesocket(bootstrap);
     }
 }
 
@@ -4692,6 +3788,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
         AddClipboardFormatListener(hwnd);
         SetTimer(hwnd, ID_ZONE_TRACK_TIMER, 100, nullptr);
+        SetTimer(hwnd, ID_WHITEBOARD_TIMER, 16, nullptr);
         return 0;
     }
 
@@ -4803,9 +3900,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         {
             UpdateZoneOutline();
             UpdateWhiteboardOverlay();
+            RECT mapping{};
+            const bool valid = GetCurrentMappingRect(mapping);
+            const int w = valid ? mapping.right - mapping.left : 0;
+            const int h = valid ? mapping.bottom - mapping.top : 0;
+            const int oldW = gMappingWidth.exchange(w);
+            const int oldH = gMappingHeight.exchange(h);
+            if (oldW != w || oldH != h) SendWhiteboardStateToBrowser();
+            return 0;
+        }
+        if (wParam == ID_WHITEBOARD_TIMER)
+        {
+            if (gWhiteboardWindow && gWhiteboardActive.load())
+                InvalidateRect(gWhiteboardWindow, nullptr, FALSE);
             return 0;
         }
         break;
+
+    case WM_APP_WHITEBOARD:
+        SendMessageW(gWhiteboardToggle, BM_SETCHECK, gWhiteboardActive.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+        UpdateWhiteboardOverlay();
+        return 0;
+    case WM_APP_CLIP_WHITEBOARD:
+        ClipWhiteboardToClipboard();
+        return 0;
 
     case WM_DISPLAYCHANGE:
         RefreshVirtualDesktopGeometry();
@@ -4837,6 +3955,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
         RemoveClipboardFormatListener(hwnd);
         KillTimer(hwnd, ID_ZONE_TRACK_TIMER);
+        KillTimer(hwnd, ID_WHITEBOARD_TIMER);
+        StopServer();
         DestroyZoneSelector();
         DestroyZoneOutline();
         DestroyWhiteboardOverlay();
@@ -4852,6 +3972,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     gInstance = instance;
+    gUiThreadId = GetCurrentThreadId();
     gDarkBackgroundBrush = CreateSolidBrush(kDarkBackground);
     gDarkControlBrush = CreateSolidBrush(kDarkControl);
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -4950,16 +4071,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     std::string ip = "127.0.0.1";
     if (WSAStartup(MAKEWORD(2, 2), &addressWsa) == 0)
     {
-        ip = GetConfiguredServerIPv4();
+        ip = GetLocalIPv4();
         WSACleanup();
     }
 
     const std::wstring url =
-        L"https://" +
-        std::wstring(ip.begin(), ip.end()) +
-        L":8765    setup: http://" +
-        std::wstring(ip.begin(), ip.end()) +
-        L":8764";
+        L"http://" + std::wstring(ip.begin(), ip.end()) + L":8765";
     SetWindowTextW(gUrlText, url.c_str());
 
     if (!gPenDevice)
@@ -4969,8 +4086,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             L"Warning: Windows synthetic pen device creation failed. Finger mouse can still work.");
     }
 
-    gBootstrapThread =
-        std::thread(BootstrapServerMain);
+    gOutboundThread = std::thread(OutboundMain);
     gServerThread = std::thread(ServerMain);
 
     MSG message{};
@@ -4985,10 +4101,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     {
         gServerThread.join();
     }
-    if (gBootstrapThread.joinable())
-    {
-        gBootstrapThread.join();
-    }
+    if (gOutboundThread.joinable()) gOutboundThread.join();
+    ReleaseActiveInputState();
 
     if (gPenDevice)
     {
@@ -4996,11 +4110,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gPenDevice = nullptr;
     }
 
-    if (gWicFactory)
-    {
-        gWicFactory->Release();
-        gWicFactory = nullptr;
-    }
 
     if (SUCCEEDED(comResult))
     {
