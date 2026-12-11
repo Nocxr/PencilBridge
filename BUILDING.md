@@ -15,10 +15,10 @@ GNU Make is the command entry point. CMake uses CXX as the language name for C++
 | `make uninstall` | Remove managed command launchers |
 | `make help` | Show commands and project extensions |
 
-Overrides: CONFIG (Release), BUILD_DIR (build), GENERATOR (Ninja), ARGS, CMAKE, CTEST, CMAKE_ARGS, BUILD_ARGS. Existing Mac build-mac defaults are preserved for Nex. For Visual Studio/multi-config generators, set EXE to the actual configuration subdirectory executable; Mac app-bundle projects use their existing bundle names. If a cache uses another generator, select that generator or use a new BUILD_DIR; do not delete an unrelated build directory.
+Overrides: CONFIG (Release), BUILD_DIR (build), GENERATOR (Ninja), ARGS, CMAKE, CTEST, CMAKE_ARGS, BUILD_ARGS. PencilBridge is a Windows-only host. Visual Studio and Ninja Multi-Config select the configuration subdirectory automatically; EXE can override the executable path. If a cache uses another generator, select that generator or use a new BUILD_DIR; do not delete an unrelated build directory.
 
-Windows installation creates a managed command in %LOCALAPPDATA%/CxxTools/bin and adds that one directory to user PATH. It points to the executable in this checkout so runtime DLLs, modules and assets stay together. Open a new terminal after installing. Reinstall after moving the checkout. Unix installation creates a link under ~/.local/bin; that directory must be on PATH. Uninstall preserves shared PATH entries used by other tools.
+Windows installation creates a managed command in %LOCALAPPDATA%/CxxTools/bin and adds that one directory to user PATH. It points to the executable in this checkout so runtime DLLs, modules and assets stay together. Open a new terminal after installing. Reinstall after moving the checkout. Uninstall preserves shared PATH entries used by other tools.
 
 Use the root Makefile and scripts as the standard for new C/C++ projects. Repository AGENTS.md preserves this command format for future work. The connector cannot change global Codex instructions on a local computer.
 
-Validation: Makefile parsing/help, command dry runs, helper script syntax and ordering checks. No actual builds, launches, PATH writes or GitHub Actions were executed as part of this change. Validate platform builds with the available compiler and dependencies.
+Launch through make run, Run.ps1, or the installed command. Each provisions/reuses HTTPS certificates before starting the visible Win32 host. Direct executable launch requires certificates already provisioned. make test runs input protocol unit tests. Native build, launch, certificate provisioning and tests require Windows; not verified in GHCM.

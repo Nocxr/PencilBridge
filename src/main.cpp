@@ -21,6 +21,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -33,6 +36,7 @@
 #include <vector>
 
 #include "web_ui.h"
+#include "input_protocol.h"
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -46,6 +50,10 @@
 namespace
 {
 constexpr UINT WM_APP_STATUS = WM_APP + 1;
+constexpr UINT WM_APP_INPUT = WM_APP + 2;
+constexpr size_t kMaxImageBytes = 32u * 1024u * 1024u;
+constexpr size_t kMaxQueuedEvents = 512;
+constexpr size_t kMaxConnections = 8;
 constexpr int ID_TARGET_COMBO = 1001;
 constexpr int ID_REFRESH_BUTTON = 1002;
 constexpr int ID_SELECT_ZONE_BUTTON = 1003;
@@ -116,6 +124,11 @@ std::atomic<int> gWhiteboardBrushSize{7};
 std::atomic<COLORREF> gWhiteboardBrushColor{RGB(255, 70, 60)};
 std::mutex gWhiteboardMutex;
 std::vector<WhiteboardSegment> gWhiteboardSegments;
+HDC gInkDc = nullptr;
+HBITMAP gInkBitmap = nullptr;
+HGDIOBJ gInkOldBitmap = nullptr;
+int gInkWidth = 0, gInkHeight = 0;
+size_t gInkRendered = 0;
 bool gWhiteboardStrokeActive = false;
 double gWhiteboardLastX = 0.0;
 double gWhiteboardLastY = 0.0;
@@ -136,6 +149,19 @@ std::mutex gOpenClientSocketsMutex;
 std::vector<SOCKET> gOpenClientSockets;
 std::thread gServerThread;
 std::thread gBootstrapThread;
+std::thread gSenderThread;
+std::atomic<uint64_t> gSessionEpoch{0};
+struct SessionMessage { uint64_t epoch; uint8_t opcode; std::string payload; };
+std::mutex gIncomingMutex;
+std::deque<SessionMessage> gIncoming;
+size_t gIncomingBytes = 0;
+bool gInputPosted = false;
+std::mutex gOutgoingMutex;
+std::condition_variable gOutgoingReady;
+std::deque<SessionMessage> gOutgoing;
+size_t gOutgoingBytes = 0;
+uint64_t gLastMappingEpoch = 0;
+int gLastMappingWidth = 0, gLastMappingHeight = 0;
 
 struct TlsConnection
 {
@@ -239,10 +265,12 @@ void ApplyDarkControlTheme(HWND hwnd)
     SendMessageW(hwnd, WM_THEMECHANGED, 0, 0);
 }
 
-void RegisterOpenClientSocket(SOCKET socket)
+bool RegisterOpenClientSocket(SOCKET socket)
 {
     std::lock_guard lock(gOpenClientSocketsMutex);
+    if (!gRunning.load() || gOpenClientSockets.size() >= kMaxConnections) return false;
     gOpenClientSockets.push_back(socket);
+    return true;
 }
 
 void UnregisterOpenClientSocket(SOCKET socket)
@@ -353,6 +381,7 @@ void UpdateWhiteboardOverlay();
 void SetWhiteboardActive(bool active);
 void ClearWhiteboardInk();
 void ClipWhiteboardToClipboard();
+void ReleaseActiveInputState();
 
 bool ActivateTargetWindow(HWND target)
 {
@@ -375,11 +404,13 @@ void SelectComboIndex(int index, bool activate)
 {
     if (index < 0 || index >= static_cast<int>(gWindows.size()))
     {
+        ReleaseActiveInputState();
         gTargetWindow.store(nullptr);
         return;
     }
 
     const HWND target = gWindows[static_cast<size_t>(index)].hwnd;
+    if (gTargetWindow.load() != target) ReleaseActiveInputState();
     const HWND previousTarget = gTargetWindow.exchange(target);
 
     if (previousTarget && previousTarget != target &&
@@ -429,6 +460,7 @@ void RefreshWindows()
     }
     else
     {
+        ReleaseActiveInputState();
         gTargetWindow.store(nullptr);
         SetWindowTextW(gStatusText, L"No eligible target windows found.");
     }
@@ -683,8 +715,11 @@ bool AcceptTlsConnection(
     std::vector<uint8_t> incoming;
     incoming.reserve(32 * 1024);
 
+    const auto handshakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (gRunning.load())
     {
+        if (std::chrono::steady_clock::now() >= handshakeDeadline) return false;
+        if (incoming.size() > 128 * 1024) return false;
         if (incoming.empty())
         {
             std::array<uint8_t, 16 * 1024> buffer{};
@@ -1171,6 +1206,10 @@ std::string GetHeaderValue(const std::string& request, const std::string& wanted
 std::string MakeWebSocketAccept(const std::string& key)
 {
     constexpr char kGuid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    DWORD decodedLength = 0;
+    if (key.size() != 24 || !CryptStringToBinaryA(key.c_str(), static_cast<DWORD>(key.size()),
+            CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, nullptr, &decodedLength, nullptr, nullptr) ||
+        decodedLength != 16) return {};
     const std::string input = key + kGuid;
 
     BCRYPT_ALG_HANDLE algorithm = nullptr;
@@ -1328,23 +1367,47 @@ bool SendWebSocketFrame(SOCKET socket, uint8_t opcode, const std::string& payloa
         payload.size());
 }
 
-void SendWhiteboardStateToBrowser()
+// Only the sender thread performs ordinary outbound WebSocket writes.
+bool QueueOutgoing(uint8_t opcode, std::string payload)
 {
-    const SOCKET socket = gWebSocketClient.load();
-    if (socket == INVALID_SOCKET)
+    const auto epoch = gSessionEpoch.load();
+    if (gWebSocketClient.load() == INVALID_SOCKET || payload.size() > kMaxImageBytes) return false;
     {
-        return;
+        std::lock_guard lock(gOutgoingMutex);
+        if (!gRunning.load() || gOutgoing.size() >= 64 ||
+            gOutgoingBytes + payload.size() > kMaxImageBytes) return false;
+        gOutgoingBytes += payload.size();
+        gOutgoing.push_back({epoch, opcode, std::move(payload)});
     }
-
-    const std::string state =
-        gWhiteboardActive.load(std::memory_order_relaxed)
-            ? "state,whiteboard,1"
-            : "state,whiteboard,0";
-
-    std::lock_guard lock(gWebSocketSendMutex);
-    SendWebSocketFrame(socket, 0x1, state);
+    gOutgoingReady.notify_one();
+    return true;
 }
 
+void SenderMain()
+{
+    while (gRunning.load())
+    {
+        SessionMessage item{};
+        {
+            std::unique_lock lock(gOutgoingMutex);
+            gOutgoingReady.wait(lock, [] { return !gRunning.load() || !gOutgoing.empty(); });
+            if (!gRunning.load()) break;
+            item = std::move(gOutgoing.front());
+            gOutgoing.pop_front();
+            gOutgoingBytes -= item.payload.size();
+        }
+        std::lock_guard lock(gWebSocketSendMutex);
+        const auto socket = gWebSocketClient.load();
+        if (socket == INVALID_SOCKET || item.epoch != gSessionEpoch.load()) continue;
+        if (!SendWebSocketFrame(socket, item.opcode, item.payload))
+            shutdown(socket, SD_BOTH);
+    }
+}
+
+void SendWhiteboardStateToBrowser()
+{
+    QueueOutgoing(0x1, gWhiteboardActive.load() ? "state,whiteboard,1" : "state,whiteboard,0");
+}
 
 void ReleaseCom(IUnknown*& value)
 {
@@ -1519,7 +1582,9 @@ bool CaptureClipboardPng(std::vector<uint8_t>& png)
 bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
 {
     dibOut = nullptr;
-    if (!png || pngSize == 0 || pngSize > static_cast<size_t>(MAXDWORD) || !EnsureWicFactory())
+    constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!png || pngSize < sizeof(signature) || pngSize > kMaxImageBytes ||
+        std::memcmp(png, signature, sizeof(signature)) != 0 || !EnsureWicFactory())
     {
         return false;
     }
@@ -1570,7 +1635,10 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
         hr = converter->GetSize(&width, &height);
     }
 
-    const size_t stride = static_cast<size_t>(width) * 4;
+    // Reject oversized decoded images before allocating or multiplying dimensions.
+    if (width > 16384 || height > 16384 || uint64_t(width) * height > 32ull * 1024 * 1024)
+        hr = E_INVALIDARG;
+    const size_t stride = SUCCEEDED(hr) ? static_cast<size_t>(width) * 4 : 0;
     const size_t pixelBytes = stride * static_cast<size_t>(height);
     const size_t totalBytes = sizeof(BITMAPV5HEADER) + pixelBytes;
 
@@ -1588,6 +1656,7 @@ bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
         }
     }
 
+    if (SUCCEEDED(hr) && !dibOut) hr = E_INVALIDARG;
     if (SUCCEEDED(hr))
     {
         auto* memory = static_cast<uint8_t*>(GlobalLock(dibOut));
@@ -1703,22 +1772,13 @@ bool PutPngOnClipboard(const uint8_t* png, size_t pngSize)
 
 bool SendPngToIpad(const std::vector<uint8_t>& png)
 {
-    const SOCKET socket = gWebSocketClient.load();
-    if (socket == INVALID_SOCKET || png.empty())
-    {
-        return false;
-    }
-
-    std::lock_guard lock(gWebSocketSendMutex);
-    return SendWebSocketFrameBytes(
-        socket,
-        0x2,
-        png.data(),
-        png.size());
+    return !png.empty() && png.size() <= kMaxImageBytes &&
+        QueueOutgoing(0x2, std::string(reinterpret_cast<const char*>(png.data()), png.size()));
 }
 
 void SendClipboardToIpad()
 {
+    if (gWebSocketClient.load() == INVALID_SOCKET) return;
     std::vector<uint8_t> png;
     if (!CaptureClipboardPng(png))
     {
@@ -1767,7 +1827,7 @@ bool PointBelongsToTarget(POINT point, HWND target)
 
 bool CaptureTargetGeometry(HWND target, TargetGeometry& geometry)
 {
-    if (!target || !IsWindow(target) || !IsWindowVisible(target))
+    if (!target || !IsWindow(target) || !IsWindowVisible(target) || IsIconic(target))
     {
         geometry.valid = false;
         return false;
@@ -1959,18 +2019,6 @@ bool MapToTarget(double normalizedX, double normalizedY, POINT& outPoint, HWND& 
     return MapWithGeometry(geometry, normalizedX, normalizedY, outPoint, outTarget);
 }
 
-struct InputEvent
-{
-    char device = '\0';
-    char phase = '\0';
-    double x = 0.0;
-    double y = 0.0;
-    double pressure = 0.0;
-    int tiltX = 0;
-    int tiltY = 0;
-    int pointerId = 0;
-};
-
 bool MapPenToTarget(
     const InputEvent& event,
     POINT& outPoint,
@@ -1986,6 +2034,8 @@ bool MapPenToTarget(
     }
 
     const HWND selectedTarget = gTargetWindow.load();
+    if (!selectedTarget || !IsWindow(selectedTarget) || !IsWindowVisible(selectedTarget) || IsIconic(selectedTarget))
+        return false;
 
     if (event.phase == 'd' ||
         !gPenDown ||
@@ -2004,73 +2054,6 @@ bool MapPenToTarget(
         event.y,
         outPoint,
         outTarget);
-}
-
-bool ParseDouble(std::string_view text, double& value)
-{
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    return result.ec == std::errc{} &&
-           result.ptr == end &&
-           std::isfinite(value);
-}
-
-bool ParseInt(std::string_view text, int& value)
-{
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-}
-
-bool ParseInputEvent(const std::string& message, InputEvent& event)
-{
-    std::array<std::string_view, 8> parts;
-    const std::string_view view(message);
-    size_t partIndex = 0;
-    size_t start = 0;
-
-    while (partIndex < parts.size())
-    {
-        const size_t comma = view.find(',', start);
-        if (comma == std::string_view::npos)
-        {
-            parts[partIndex++] = view.substr(start);
-            break;
-        }
-
-        parts[partIndex++] = view.substr(start, comma - start);
-        start = comma + 1;
-    }
-
-    if (partIndex != parts.size() ||
-        start < view.size() && view.find(',', start) != std::string_view::npos ||
-        parts[0].size() != 1 ||
-        parts[1].size() != 1)
-    {
-        return false;
-    }
-
-    event.device = parts[0][0];
-    event.phase = parts[1][0];
-
-    if (!ParseDouble(parts[2], event.x) ||
-        !ParseDouble(parts[3], event.y) ||
-        !ParseDouble(parts[4], event.pressure) ||
-        !ParseInt(parts[5], event.tiltX) ||
-        !ParseInt(parts[6], event.tiltY) ||
-        !ParseInt(parts[7], event.pointerId))
-    {
-        return false;
-    }
-
-    event.x = std::clamp(event.x, 0.0, 1.0);
-    event.y = std::clamp(event.y, 0.0, 1.0);
-    event.pressure = std::clamp(event.pressure, 0.0, 1.0);
-    event.tiltX = std::clamp(event.tiltX, -90, 90);
-    event.tiltY = std::clamp(event.tiltY, -90, 90);
-    return true;
 }
 
 void RefreshVirtualDesktopGeometry()
@@ -2147,6 +2130,9 @@ void InjectPen(const InputEvent& event, POINT point, HWND target)
 
     if (event.phase == 'h')
     {
+        if (!gPenDown && (gScreenRectActive.load() || PointBelongsToTarget(point, target)))
+            gPenInRange = InjectPenPacket(point, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE,
+                                         0, event.tiltX, event.tiltY);
         return;
     }
 
@@ -2294,6 +2280,7 @@ void SendKeyboardShortcut(WORD key)
     if (!screenRectMode)
     {
         ActivateTargetWindow(target);
+        if (GetForegroundWindow() != target) return;
     }
 
     std::array<INPUT, 4> inputs{};
@@ -2333,6 +2320,7 @@ void SendCtrlWheelZoom(int steps, double normalizedX, double normalizedY)
     if (!gScreenRectActive.load(std::memory_order_relaxed))
     {
         ActivateTargetWindow(target);
+        if (!PointBelongsToTarget(point, target)) return;
     }
 
     SetCursorPos(point.x, point.y);
@@ -2445,6 +2433,9 @@ bool ProcessCommandMessage(std::string_view message)
         return true;
     }
 
+    if (message == "cmd,heartbeat") { QueueOutgoing(1, "state,heartbeat"); return true; }
+    if (message == "cmd,release") { ReleaseActiveInputState(); return true; }
+
     if (message == "cmd,undo")
     {
         SendKeyboardShortcut('Z');
@@ -2505,7 +2496,9 @@ void InjectTouchMouse(const InputEvent& event, POINT point, HWND target)
     {
         if (gTouchDown)
         {
-            return;
+            SendMouseButton(MOUSEEVENTF_LEFTUP);
+            gTouchDown = false;
+            gActiveTouchPointer = -1;
         }
         if (!gScreenRectActive.load(std::memory_order_relaxed))
         {
@@ -2671,6 +2664,7 @@ void InjectGestureTouch(const InputEvent& event, POINT point, HWND target)
         !gScreenRectActive.load(std::memory_order_relaxed))
     {
         ActivateTargetWindow(target);
+        if (!PointBelongsToTarget(point, target)) return;
     }
 
     GestureTouchState* changed = nullptr;
@@ -2750,6 +2744,13 @@ void DrawWhiteboardInput(const InputEvent& event)
     }
 
     std::lock_guard lock(gWhiteboardMutex);
+    if (gWhiteboardSegments.size() >= 250000)
+    {
+        if (gWhiteboardStrokeActive || event.phase == 'd')
+            PostStatus(L"Whiteboard history limit reached. Clear ink to continue.");
+        gWhiteboardStrokeActive = false;
+        return;
+    }
 
     const int baseSize =
         gWhiteboardBrushSize.load(std::memory_order_relaxed);
@@ -2816,7 +2817,7 @@ void DrawWhiteboardInput(const InputEvent& event)
             gWhiteboardWindow,
             nullptr,
             nullptr,
-            RDW_INVALIDATE | RDW_UPDATENOW);
+            RDW_INVALIDATE);
     }
 }
 
@@ -2853,6 +2854,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapPenToTarget(event, point, target))
         {
+            ReleaseActiveInputState();
             return;
         }
         InjectPen(event, point, target);
@@ -2861,6 +2863,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapToTarget(event.x, event.y, point, target))
         {
+            ReleaseActiveInputState();
             return;
         }
         InjectTouchMouse(event, point, target);
@@ -2869,6 +2872,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapToTarget(event.x, event.y, point, target))
         {
+            ReleaseActiveInputState();
             return;
         }
         InjectGestureTouch(event, point, target);
@@ -2888,6 +2892,7 @@ void ReleaseActiveInputState()
 
     ReleaseGestureTouches();
 
+    gWhiteboardStrokeActive = false;
     if (gPenDown && gPenDevice)
     {
         InjectPenPacket(
@@ -2904,141 +2909,155 @@ void ReleaseActiveInputState()
             gLastPenTiltY);
     }
 
+    if (!gPenDown && gPenInRange && gPenDevice)
+        InjectPenPacket(gLastPenScreenPoint, POINTER_FLAG_UPDATE, 0, gLastPenTiltX, gLastPenTiltY);
     gPenDown = false;
     gPenInRange = false;
     gPenTargetGeometry.valid = false;
 }
 
+// All input, clipboard COM and HWND work runs on the main message thread.
+void SignalInputLocked()
+{
+    if (!gInputPosted)
+        gInputPosted = PostMessageW(gMainWindow, WM_APP_INPUT, 0, 0) != FALSE;
+}
+
+uint64_t ChangeSession(SOCKET socket, SOCKET expected = INVALID_SOCKET, bool disconnect = false)
+{
+    std::lock_guard lock(gIncomingMutex);
+    if (disconnect && gWebSocketClient.load() != expected) return 0;
+    const SOCKET previous = gWebSocketClient.exchange(socket);
+    if (previous != INVALID_SOCKET && previous != socket) shutdown(previous, SD_BOTH);
+    const uint64_t epoch = ++gSessionEpoch;
+    gIncoming.clear();
+    gIncomingBytes = 0;
+    gIncoming.push_back({epoch, 0, {}});
+    {
+        std::lock_guard outgoingLock(gOutgoingMutex);
+        gOutgoing.clear();
+        gOutgoingBytes = 0;
+    }
+    SignalInputLocked();
+    return epoch;
+}
+
+bool QueueIncoming(uint64_t epoch, uint8_t opcode, std::string payload)
+{
+    std::lock_guard lock(gIncomingMutex);
+    if (!gRunning.load() || epoch != gSessionEpoch.load() ||
+        gIncoming.size() >= kMaxQueuedEvents ||
+        gIncomingBytes + payload.size() > kMaxImageBytes) return false;
+    gIncomingBytes += payload.size();
+    gIncoming.push_back({epoch, opcode, std::move(payload)});
+    SignalInputLocked();
+    return gInputPosted;
+}
+
+void ProcessQueuedInput()
+{
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        SessionMessage item{};
+        {
+            std::lock_guard lock(gIncomingMutex);
+            if (gIncoming.empty()) break;
+            item = std::move(gIncoming.front());
+            gIncoming.pop_front();
+            gIncomingBytes -= item.payload.size();
+        }
+        if (item.epoch != gSessionEpoch.load() || !gRunning.load()) continue;
+        if (item.opcode == 0)
+        {
+            ReleaseActiveInputState();
+            SendWhiteboardStateToBrowser();
+            gLastMappingEpoch = 0;
+        }
+        else if (item.opcode == 1) ProcessInputMessage(item.payload);
+        else if (item.opcode == 2)
+            PostStatus(PutPngOnClipboard(reinterpret_cast<const uint8_t*>(item.payload.data()),
+                                       item.payload.size()) ?
+                L"Marked-up image copied to Windows clipboard." : L"Could not decode markup image.");
+    }
+    std::lock_guard lock(gIncomingMutex);
+    gInputPosted = false;
+    if (!gIncoming.empty()) SignalInputLocked();
+}
+
 void WebSocketLoop(SOCKET socket)
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
-    const SOCKET previous = gWebSocketClient.exchange(socket);
-    if (previous != INVALID_SOCKET && previous != socket)
+    // Serialize session changes with sender so a reused socket cannot get old data.
+    uint64_t epoch;
     {
-        shutdown(previous, SD_BOTH);
-        ReleaseActiveInputState();
-        PostStatus(L"New browser connection took over the active session.");
+        std::lock_guard lock(gWebSocketSendMutex);
+        if (!gRunning.load()) return;
+        epoch = ChangeSession(socket);
     }
-    else
-    {
-        PostStatus(L"iPad/browser connected. Input is live.");
-    }
-
-    SendWhiteboardStateToBrowser();
-
-    while (gRunning.load() && gWebSocketClient.load() == socket)
+    PostStatus(L"iPad/browser connected. Input is live.");
+    DWORD timeout = 30000;
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    uint8_t fragmentedOpcode = 0;
+    std::string fragmented;
+    while (gRunning.load() && gSessionEpoch.load() == epoch)
     {
         uint8_t header[2]{};
-        if (!RecvExact(socket, header, sizeof(header)))
-        {
-            break;
-        }
-
-        const uint8_t opcode = static_cast<uint8_t>(header[0] & 0x0F);
-        const bool masked = (header[1] & 0x80) != 0;
+        if (!RecvExact(socket, header, 2)) break;
+        const bool fin = (header[0] & 0x80) != 0;
+        const uint8_t opcode = header[0] & 0x0F;
+        if ((header[0] & 0x70) || !(header[1] & 0x80) ||
+            (opcode > 2 && opcode != 8 && opcode != 9 && opcode != 10)) break;
+        const bool control = opcode >= 8;
         uint64_t length = header[1] & 0x7F;
-
-        if (length == 126)
+        if (control && (!fin || length > 125)) break;
+        if (length == 126 || length == 127)
         {
-            uint8_t extended[2]{};
-            if (!RecvExact(socket, extended, sizeof(extended)))
-            {
-                break;
-            }
-            length = (static_cast<uint64_t>(extended[0]) << 8) | extended[1];
-        }
-        else if (length == 127)
-        {
+            const size_t count = length == 126 ? 2 : 8;
             uint8_t extended[8]{};
-            if (!RecvExact(socket, extended, sizeof(extended)))
-            {
-                break;
-            }
-
+            if (!RecvExact(socket, extended, count)) break;
             length = 0;
-            for (uint8_t byte : extended)
-            {
-                length = (length << 8) | byte;
-            }
+            for (size_t i = 0; i < count; ++i) length = (length << 8) | extended[i];
+            if (length < (count == 2 ? 126u : 65536u)) break;
         }
-
-        if (length > 32ull * 1024ull * 1024ull)
-        {
-            break;
-        }
-
+        if (opcode == 0 && !fragmentedOpcode) break;
+        if (!control && opcode != 0 && fragmentedOpcode) break;
+        const uint8_t messageOpcode = opcode == 0 ? fragmentedOpcode : opcode;
+        const size_t limit = messageOpcode == 1 ? 1024 : kMaxImageBytes;
+        if (length > limit || (!control && fragmented.size() + length > limit)) break;
         uint8_t mask[4]{};
-        if (masked && !RecvExact(socket, mask, sizeof(mask)))
-        {
-            break;
-        }
-
+        if (!RecvExact(socket, mask, 4)) break;
         std::string payload(static_cast<size_t>(length), '\0');
-        if (length > 0 && !RecvExact(socket, reinterpret_cast<uint8_t*>(payload.data()), static_cast<size_t>(length)))
+        if (length && !RecvExact(socket, reinterpret_cast<uint8_t*>(payload.data()), payload.size())) break;
+        for (size_t i = 0; i < payload.size(); ++i)
+            payload[i] = static_cast<char>(static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
+        if (gSessionEpoch.load() != epoch) break;
+        if (opcode == 8 || opcode == 9)
         {
-            break;
-        }
-
-        if (masked)
-        {
-            for (size_t i = 0; i < payload.size(); ++i)
-            {
-                payload[i] = static_cast<char>(
-                    static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
-            }
-        }
-
-        if (gWebSocketClient.load() != socket)
-        {
-            break;
-        }
-
-        if (opcode == 0x8)
-        {
-            {
-                std::lock_guard lock(gWebSocketSendMutex);
-                SendWebSocketFrame(socket, 0x8, {});
-            }
-            break;
-        }
-        if (opcode == 0x9)
-        {
-            {
-                std::lock_guard lock(gWebSocketSendMutex);
-                if (!SendWebSocketFrame(socket, 0xA, payload))
-                {
-                    break;
-                }
-            }
+            std::lock_guard lock(gWebSocketSendMutex);
+            if (gSessionEpoch.load() != epoch ||
+                !SendWebSocketFrame(socket, opcode == 8 ? 8 : 10, payload) || opcode == 8) break;
             continue;
         }
-        if (opcode == 0x1)
+        if (opcode == 10) continue;
+        if (!fin)
         {
-            ProcessInputMessage(payload);
+            fragmentedOpcode = messageOpcode;
+            fragmented += payload;
+            continue;
         }
-        else if (opcode == 0x2)
+        if (fragmentedOpcode)
         {
-            if (PutPngOnClipboard(
-                    reinterpret_cast<const uint8_t*>(payload.data()),
-                    payload.size()))
-            {
-                PostStatus(L"Marked-up image copied back to the Windows clipboard.");
-            }
-            else
-            {
-                PostStatus(L"Could not decode the marked-up PNG from iPad.");
-            }
+            fragmented += payload;
+            payload = std::move(fragmented);
+            fragmented.clear();
+            fragmentedOpcode = 0;
         }
+        if (!QueueIncoming(epoch, messageOpcode, std::move(payload))) break;
     }
 
-    SOCKET expected = socket;
-    if (gWebSocketClient.compare_exchange_strong(
-            expected,
-            INVALID_SOCKET))
     {
-        ReleaseActiveInputState();
-        PostStatus(L"Client disconnected. Waiting for iPad/browser...");
+        std::lock_guard lock(gWebSocketSendMutex);
+        if (ChangeSession(INVALID_SOCKET, socket, true))
+            PostStatus(L"Client disconnected. Waiting for iPad/browser...");
     }
 }
 
@@ -3047,8 +3066,10 @@ bool ReadHttpRequest(SOCKET socket, std::string& request)
     request.clear();
     std::array<char, 2048> buffer{};
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (request.find("\r\n\r\n") == std::string::npos)
     {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         const int received =
             RecvSome(
                 socket,
@@ -3085,8 +3106,7 @@ void SendHttp(SOCKET socket, std::string_view status, std::string_view contentTy
 
 void HandleClient(SOCKET socket)
 {
-    RegisterOpenClientSocket(socket);
-
+    // Registered by the accept loop before the worker starts.
     auto tls =
         std::make_shared<TlsConnection>();
     if (!AcceptTlsConnection(socket, tls))
@@ -3117,7 +3137,8 @@ void HandleClient(SOCKET socket)
     if (method == "GET" && path == "/ws" && upgrade == "websocket")
     {
         const std::string key = GetHeaderValue(request, "Sec-WebSocket-Key");
-        const std::string accept = MakeWebSocketAccept(key);
+        const std::string accept = key.size() == 24 && GetHeaderValue(request, "Sec-WebSocket-Version") == "13"
+            ? MakeWebSocketAccept(key) : std::string{};
         if (accept.empty())
         {
             SendHttp(socket, "400 Bad Request", "text/plain; charset=utf-8", "Bad WebSocket handshake");
@@ -3148,6 +3169,7 @@ void HandleClient(SOCKET socket)
         SendHttp(socket, "404 Not Found", "text/plain; charset=utf-8", "Not found");
     }
 
+    std::lock_guard lock(gWebSocketSendMutex);
     UnregisterTlsConnection(socket);
     UnregisterOpenClientSocket(socket);
     shutdown(socket, SD_BOTH);
@@ -3207,9 +3229,11 @@ bool ReadRawHttpRequest(
     request.clear();
     std::array<char, 2048> buffer{};
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (request.find("\r\n\r\n") ==
            std::string::npos)
     {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         const int received =
             RawRecvSome(
                 socket,
@@ -3236,7 +3260,10 @@ void HandleBootstrapClient(
     SOCKET socket,
     const std::string& ip)
 {
-    RegisterOpenClientSocket(socket);
+    if (!RegisterOpenClientSocket(socket)) { closesocket(socket); return; }
+    DWORD timeout = 5000;
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
 
     std::string request;
     if (!ReadRawHttpRequest(socket, request))
@@ -3513,7 +3540,8 @@ void ServerMain()
         L":8764";
     PostStatus(ready);
 
-    std::vector<std::thread> clientThreads;
+    struct ClientWorker { std::thread thread; std::shared_ptr<std::atomic<bool>> done; };
+    std::vector<ClientWorker> clientThreads;
 
     while (gRunning.load())
     {
@@ -3538,17 +3566,29 @@ void ServerMain()
             continue;
         }
 
-        clientThreads.emplace_back(HandleClient, client);
+        for (auto it = clientThreads.begin(); it != clientThreads.end(); )
+        {
+            if (it->done->load())
+            {
+                it->thread.join();
+                it = clientThreads.erase(it);
+            }
+            else ++it;
+        }
+        if (!RegisterOpenClientSocket(client)) { closesocket(client); continue; }
+        DWORD timeout = 5000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        clientThreads.push_back({std::thread([client, done] {
+            HandleClient(client);
+            done->store(true);
+        }), done});
     }
 
     ShutdownOpenClientSockets();
-    for (std::thread& clientThread : clientThreads)
-    {
-        if (clientThread.joinable())
-        {
-            clientThread.join();
-        }
-    }
+    for (auto& worker : clientThreads)
+        if (worker.thread.joinable()) worker.thread.join();
 
     const SOCKET current = gListenSocket.exchange(INVALID_SOCKET);
     if (current != INVALID_SOCKET)
@@ -3560,11 +3600,80 @@ void ServerMain()
 }
 
 
+void PaintInkSegment(HDC dc, const WhiteboardSegment& segment, int width, int height)
+{
+    const int x1 = static_cast<int>(std::lround(segment.x1 * (width - 1)));
+    const int y1 = static_cast<int>(std::lround(segment.y1 * (height - 1)));
+    const int x2 = static_cast<int>(std::lround(segment.x2 * (width - 1)));
+    const int y2 = static_cast<int>(std::lround(segment.y2 * (height - 1)));
+    HPEN pen = CreatePen(PS_SOLID, segment.width, segment.color);
+    if (!pen) return;
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    if (x1 == x2 && y1 == y2)
+    {
+        HBRUSH brush = CreateSolidBrush(segment.color);
+        if (brush)
+        {
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            Ellipse(dc, x1 - segment.width / 2, y1 - segment.width / 2,
+                    x1 + segment.width / 2 + 1, y1 + segment.width / 2 + 1);
+            SelectObject(dc, oldBrush);
+            DeleteObject(brush);
+        }
+    }
+    else
+    {
+        MoveToEx(dc, x1, y1, nullptr);
+        LineTo(dc, x2, y2);
+    }
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+void DestroyInkSurface()
+{
+    if (gInkDc && gInkOldBitmap) SelectObject(gInkDc, gInkOldBitmap);
+    if (gInkBitmap) DeleteObject(gInkBitmap);
+    if (gInkDc) DeleteDC(gInkDc);
+    gInkDc = nullptr;
+    gInkBitmap = nullptr;
+    gInkOldBitmap = nullptr;
+    gInkWidth = gInkHeight = 0;
+    gInkRendered = 0;
+}
+
+bool UpdateInkSurface(HDC target, int width, int height)
+{
+    if (!gInkDc || width != gInkWidth || height != gInkHeight ||
+        gInkRendered > gWhiteboardSegments.size())
+    {
+        DestroyInkSurface();
+        if (width <= 0 || height <= 0 || uint64_t(width) * height > 32ull * 1024 * 1024)
+            return false;
+        gInkDc = CreateCompatibleDC(target);
+        gInkBitmap = CreateCompatibleBitmap(target, width, height);
+        if (!gInkDc || !gInkBitmap) { DestroyInkSurface(); return false; }
+        gInkOldBitmap = SelectObject(gInkDc, gInkBitmap);
+        if (!gInkOldBitmap || gInkOldBitmap == HGDI_ERROR)
+        { gInkOldBitmap = nullptr; DestroyInkSurface(); return false; }
+        RECT rect{0, 0, width, height};
+        HBRUSH background = CreateSolidBrush(RGB(1, 2, 3));
+        if (!background) { DestroyInkSurface(); return false; }
+        FillRect(gInkDc, &rect, background);
+        DeleteObject(background);
+        gInkWidth = width;
+        gInkHeight = height;
+    }
+    while (gInkRendered < gWhiteboardSegments.size())
+        PaintInkSegment(gInkDc, gWhiteboardSegments[gInkRendered++], width, height);
+    return true;
+}
+
 LRESULT CALLBACK WhiteboardProc(
     HWND hwnd,
     UINT message,
-    WPARAM,
-    LPARAM)
+    WPARAM wParam,
+    LPARAM lParam)
 {
     switch (message)
     {
@@ -3582,13 +3691,20 @@ LRESULT CALLBACK WhiteboardProc(
         RECT rect{};
         GetClientRect(hwnd, &rect);
 
-        const COLORREF keyColor = RGB(1, 2, 3);
-        HBRUSH background = CreateSolidBrush(keyColor);
-        FillRect(dc, &rect, background);
-        DeleteObject(background);
-
         const int width = std::max(1L, rect.right - rect.left);
         const int height = std::max(1L, rect.bottom - rect.top);
+        {
+            std::lock_guard lock(gWhiteboardMutex);
+            if (UpdateInkSurface(dc, width, height))
+                BitBlt(dc, 0, 0, width, height, gInkDc, 0, 0, SRCCOPY);
+            else
+            {
+                HBRUSH background = CreateSolidBrush(RGB(1, 2, 3));
+                if (background) { FillRect(dc, &rect, background); DeleteObject(background); }
+                for (const auto& segment : gWhiteboardSegments)
+                    PaintInkSegment(dc, segment, width, height);
+            }
+        }
 
         HPEN modePen = CreatePen(PS_SOLID, 2, RGB(255, 65, 180));
         HGDIOBJ oldModePen = SelectObject(dc, modePen);
@@ -3602,61 +3718,17 @@ LRESULT CALLBACK WhiteboardProc(
         SetTextColor(dc, RGB(255, 65, 180));
         TextOutW(dc, 10, 8, L"WHITEBOARD", 10);
 
-        std::lock_guard lock(gWhiteboardMutex);
-        for (const WhiteboardSegment& segment : gWhiteboardSegments)
-        {
-            HPEN pen = CreatePen(
-                PS_SOLID,
-                segment.width,
-                segment.color);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-
-            const int x1 =
-                static_cast<int>(std::lround(
-                    segment.x1 * static_cast<double>(width - 1)));
-            const int y1 =
-                static_cast<int>(std::lround(
-                    segment.y1 * static_cast<double>(height - 1)));
-            const int x2 =
-                static_cast<int>(std::lround(
-                    segment.x2 * static_cast<double>(width - 1)));
-            const int y2 =
-                static_cast<int>(std::lround(
-                    segment.y2 * static_cast<double>(height - 1)));
-
-            if (x1 == x2 && y1 == y2)
-            {
-                HGDIOBJ oldBrush =
-                    SelectObject(dc, CreateSolidBrush(RGB(255, 70, 60)));
-                Ellipse(
-                    dc,
-                    x1 - segment.width / 2,
-                    y1 - segment.width / 2,
-                    x1 + segment.width / 2 + 1,
-                    y1 + segment.width / 2 + 1);
-                HGDIOBJ brush = SelectObject(dc, oldBrush);
-                DeleteObject(brush);
-            }
-            else
-            {
-                MoveToEx(dc, x1, y1, nullptr);
-                LineTo(dc, x2, y2);
-            }
-
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
-        }
-
         EndPaint(hwnd, &paint);
         return 0;
     }
     }
 
-    return DefWindowProcW(hwnd, message, 0, 0);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void DestroyWhiteboardOverlay()
 {
+    DestroyInkSurface();
     if (gWhiteboardWindow)
     {
         HWND window = gWhiteboardWindow;
@@ -3719,6 +3791,9 @@ void UpdateWhiteboardOverlay()
             LWA_COLORKEY);
     }
 
+    RECT current{};
+    if (IsWindowVisible(gWhiteboardWindow) && GetWindowRect(gWhiteboardWindow, &current) &&
+        EqualRect(&current, &mapping)) return;
     SetWindowPos(
         gWhiteboardWindow,
         HWND_TOPMOST,
@@ -3732,6 +3807,7 @@ void UpdateWhiteboardOverlay()
 
 void SetWhiteboardActive(bool active)
 {
+    ReleaseActiveInputState();
     gWhiteboardActive.store(active, std::memory_order_release);
     gWhiteboardStrokeActive = false;
 
@@ -3768,6 +3844,7 @@ void ClearWhiteboardInk()
         std::lock_guard lock(gWhiteboardMutex);
         gWhiteboardSegments.clear();
         gWhiteboardStrokeActive = false;
+        DestroyInkSurface();
     }
 
     if (gWhiteboardWindow)
@@ -3781,7 +3858,7 @@ HBITMAP CaptureMappingBitmap(const RECT& mapping)
 {
     const int width = mapping.right - mapping.left;
     const int height = mapping.bottom - mapping.top;
-    if (width <= 0 || height <= 0)
+    if (width <= 0 || height <= 0 || uint64_t(width) * height > 32ull * 1024 * 1024)
     {
         return nullptr;
     }
@@ -3819,51 +3896,8 @@ HBITMAP CaptureMappingBitmap(const RECT& mapping)
     if (copied)
     {
         std::lock_guard lock(gWhiteboardMutex);
-        for (const WhiteboardSegment& segment : gWhiteboardSegments)
-        {
-            HPEN pen = CreatePen(
-                PS_SOLID,
-                segment.width,
-                segment.color);
-            HGDIOBJ oldPen = SelectObject(memoryDc, pen);
-
-            const int x1 =
-                static_cast<int>(std::lround(
-                    segment.x1 * static_cast<double>(width - 1)));
-            const int y1 =
-                static_cast<int>(std::lround(
-                    segment.y1 * static_cast<double>(height - 1)));
-            const int x2 =
-                static_cast<int>(std::lround(
-                    segment.x2 * static_cast<double>(width - 1)));
-            const int y2 =
-                static_cast<int>(std::lround(
-                    segment.y2 * static_cast<double>(height - 1)));
-
-            if (x1 == x2 && y1 == y2)
-            {
-                HGDIOBJ oldBrush =
-                    SelectObject(
-                        memoryDc,
-                        CreateSolidBrush(RGB(255, 70, 60)));
-                Ellipse(
-                    memoryDc,
-                    x1 - segment.width / 2,
-                    y1 - segment.width / 2,
-                    x1 + segment.width / 2 + 1,
-                    y1 + segment.width / 2 + 1);
-                HGDIOBJ brush = SelectObject(memoryDc, oldBrush);
-                DeleteObject(brush);
-            }
-            else
-            {
-                MoveToEx(memoryDc, x1, y1, nullptr);
-                LineTo(memoryDc, x2, y2);
-            }
-
-            SelectObject(memoryDc, oldPen);
-            DeleteObject(pen);
-        }
+        for (const auto& segment : gWhiteboardSegments)
+            PaintInkSegment(memoryDc, segment, width, height);
     }
 
     SelectObject(memoryDc, oldBitmap);
@@ -3996,6 +4030,7 @@ void DestroyZoneOutline()
 
 void ClearZone()
 {
+    ReleaseActiveInputState();
     gScreenRectActive.store(false, std::memory_order_relaxed);
     gScreenRectLeft.store(0, std::memory_order_relaxed);
     gScreenRectTop.store(0, std::memory_order_relaxed);
@@ -4255,6 +4290,7 @@ void CompleteZoneSelection(HWND hwnd)
 
         gZoneActive.store(false, std::memory_order_relaxed);
         gZoneTarget.store(nullptr, std::memory_order_relaxed);
+        ReleaseActiveInputState();
         gScreenRectActive.store(true, std::memory_order_release);
         gPenTargetGeometry.valid = false;
         gSelectingScreenRect = false;
@@ -4275,6 +4311,7 @@ void CompleteZoneSelection(HWND hwnd)
     gZoneY.store(static_cast<double>(top) / static_cast<double>(height), std::memory_order_relaxed);
     gZoneWidth.store(static_cast<double>(right - left) / static_cast<double>(width), std::memory_order_relaxed);
     gZoneHeight.store(static_cast<double>(bottom - top) / static_cast<double>(height), std::memory_order_relaxed);
+    ReleaseActiveInputState();
     gZoneActive.store(true, std::memory_order_release);
     gPenTargetGeometry.valid = false;
 
@@ -4517,6 +4554,8 @@ void BeginScreenRectSelection()
 void StopServer()
 {
     gRunning.store(false);
+    gOutgoingReady.notify_all();
+    ++gSessionEpoch;
 
     const SOCKET activeWebSocket = gWebSocketClient.exchange(INVALID_SOCKET);
     if (activeWebSocket != INVALID_SOCKET)
@@ -4803,11 +4842,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         {
             UpdateZoneOutline();
             UpdateWhiteboardOverlay();
+            RECT mapping{};
+            if (GetCurrentMappingRect(mapping))
+            {
+                const int w = mapping.right - mapping.left, h = mapping.bottom - mapping.top;
+                const auto epoch = gSessionEpoch.load();
+                if (w != gLastMappingWidth || h != gLastMappingHeight || epoch != gLastMappingEpoch)
+                    if (QueueOutgoing(1, "state,mapping," + std::to_string(w) + "," + std::to_string(h)))
+                    { gLastMappingWidth = w; gLastMappingHeight = h; gLastMappingEpoch = epoch; }
+            }
             return 0;
         }
         break;
 
     case WM_DISPLAYCHANGE:
+        ReleaseActiveInputState();
         RefreshVirtualDesktopGeometry();
         return 0;
 
@@ -4822,6 +4871,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         MoveWindow(gStatusText, 20, 236, std::max(100, width - 40), 44, TRUE);
         return 0;
     }
+
+    case WM_APP_INPUT:
+        ProcessQueuedInput();
+        return 0;
 
     case WM_APP_STATUS:
     {
@@ -4971,6 +5024,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
     gBootstrapThread =
         std::thread(BootstrapServerMain);
+    gSenderThread = std::thread(SenderMain);
     gServerThread = std::thread(ServerMain);
 
     MSG message{};
@@ -4981,6 +5035,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     }
 
     StopServer();
+    if (gSenderThread.joinable()) gSenderThread.join();
     if (gServerThread.joinable())
     {
         gServerThread.join();

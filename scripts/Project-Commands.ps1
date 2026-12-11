@@ -30,7 +30,8 @@ switch ($Action) {
     'Run' {
         $target = FullPath $Executable
         if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "Executable missing: $target" }
-        $launch = @{FilePath=$target; WorkingDirectory=$projectRoot; WindowStyle='Hidden'}
+        & (Join-Path $projectRoot 'Ensure-Https.ps1')
+        $launch = @{FilePath=$target; WorkingDirectory=$projectRoot}
         if ($RunArguments) { $launch.ArgumentList = $RunArguments }
         Start-Process @launch
     }
@@ -49,6 +50,9 @@ switch ($Action) {
             }
             $links = Get-ChildItem -LiteralPath $target -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
             if ($links) { throw 'Build directory contains junctions or symlinks; remove them explicitly first.' }
+            if (!(Test-Path -LiteralPath (Join-Path $target 'CMakeCache.txt')) -and @(Get-ChildItem -LiteralPath $target -Force).Count -gt 0) {
+                throw 'Refusing to remove a nonempty directory without a CMake cache.'
+            }
             Remove-Item -LiteralPath $target -Recurse -Force
         }
     }
@@ -62,7 +66,7 @@ switch ($Action) {
         }
         $shimDir = Split-Path -Parent $shim
         New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
-        $body = "@echo off`r`nrem CxxTools managed launcher`r`npushd `"$projectRoot`"`r`n`"$target`" %*`r`nset `"CXX_EXIT=%ERRORLEVEL%`"`r`npopd`r`nexit /b %CXX_EXIT%`r`n"
+        $body = "@echo off`r`nrem CxxTools managed launcher`r`npushd `"$projectRoot`"`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"${projectRoot}\Ensure-Https.ps1`"`r`nif errorlevel 1 (popd & exit /b 1)`r`n`"$target`" %*`r`nset `"CXX_EXIT=%ERRORLEVEL%`"`r`npopd`r`nexit /b %CXX_EXIT%`r`n"
         [IO.File]::WriteAllText($shim, $body, [Text.UTF8Encoding]::new($false))
         $userPath = [Environment]::GetEnvironmentVariable('Path','User')
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
