@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "web_ui.h"
+#include "input_protocol.h"
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -714,8 +715,10 @@ bool AcceptTlsConnection(
     std::vector<uint8_t> incoming;
     incoming.reserve(32 * 1024);
 
+    const auto handshakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (gRunning.load())
     {
+        if (std::chrono::steady_clock::now() >= handshakeDeadline) return false;
         if (incoming.size() > 128 * 1024) return false;
         if (incoming.empty())
         {
@@ -1818,7 +1821,7 @@ bool PointBelongsToTarget(POINT point, HWND target)
 
 bool CaptureTargetGeometry(HWND target, TargetGeometry& geometry)
 {
-    if (!target || !IsWindow(target) || !IsWindowVisible(target))
+    if (!target || !IsWindow(target) || !IsWindowVisible(target) || IsIconic(target))
     {
         geometry.valid = false;
         return false;
@@ -2010,18 +2013,6 @@ bool MapToTarget(double normalizedX, double normalizedY, POINT& outPoint, HWND& 
     return MapWithGeometry(geometry, normalizedX, normalizedY, outPoint, outTarget);
 }
 
-struct InputEvent
-{
-    char device = '\0';
-    char phase = '\0';
-    double x = 0.0;
-    double y = 0.0;
-    double pressure = 0.0;
-    int tiltX = 0;
-    int tiltY = 0;
-    int pointerId = 0;
-};
-
 bool MapPenToTarget(
     const InputEvent& event,
     POINT& outPoint,
@@ -2055,77 +2046,6 @@ bool MapPenToTarget(
         event.y,
         outPoint,
         outTarget);
-}
-
-bool ParseDouble(std::string_view text, double& value)
-{
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    return result.ec == std::errc{} &&
-           result.ptr == end &&
-           std::isfinite(value);
-}
-
-bool ParseInt(std::string_view text, int& value)
-{
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-}
-
-bool ParseInputEvent(const std::string& message, InputEvent& event)
-{
-    std::array<std::string_view, 8> parts;
-    const std::string_view view(message);
-    size_t partIndex = 0;
-    size_t start = 0;
-
-    while (partIndex < parts.size())
-    {
-        const size_t comma = view.find(',', start);
-        if (comma == std::string_view::npos)
-        {
-            parts[partIndex++] = view.substr(start);
-            break;
-        }
-
-        parts[partIndex++] = view.substr(start, comma - start);
-        start = comma + 1;
-    }
-
-    if (partIndex != parts.size() ||
-        start < view.size() && view.find(',', start) != std::string_view::npos ||
-        std::count(view.begin(), view.end(), ',') != 7 ||
-        parts[0].size() != 1 ||
-        parts[1].size() != 1)
-    {
-        return false;
-    }
-
-    event.device = parts[0][0];
-    event.phase = parts[1][0];
-    if (std::string_view("ptg").find(event.device) == std::string_view::npos ||
-        std::string_view("dmuch").find(event.phase) == std::string_view::npos ||
-        (event.phase == 'h' && event.device != 'p')) return false;
-
-    if (!ParseDouble(parts[2], event.x) ||
-        !ParseDouble(parts[3], event.y) ||
-        !ParseDouble(parts[4], event.pressure) ||
-        !ParseInt(parts[5], event.tiltX) ||
-        !ParseInt(parts[6], event.tiltY) ||
-        !ParseInt(parts[7], event.pointerId))
-    {
-        return false;
-    }
-
-    event.x = std::clamp(event.x, 0.0, 1.0);
-    event.y = std::clamp(event.y, 0.0, 1.0);
-    event.pressure = std::clamp(event.pressure, 0.0, 1.0);
-    event.tiltX = std::clamp(event.tiltX, -90, 90);
-    event.tiltY = std::clamp(event.tiltY, -90, 90);
-    return true;
 }
 
 void RefreshVirtualDesktopGeometry()
@@ -2505,7 +2425,7 @@ bool ProcessCommandMessage(std::string_view message)
         return true;
     }
 
-    if (message == "cmd,heartbeat") return true;
+    if (message == "cmd,heartbeat") { QueueOutgoing(1, "state,heartbeat"); return true; }
     if (message == "cmd,release") { ReleaseActiveInputState(); return true; }
 
     if (message == "cmd,undo")
@@ -3003,6 +2923,11 @@ uint64_t ChangeSession(SOCKET socket, SOCKET expected = INVALID_SOCKET, bool dis
     gIncoming.clear();
     gIncomingBytes = 0;
     gIncoming.push_back({epoch, 0, {}});
+    {
+        std::lock_guard outgoingLock(gOutgoingMutex);
+        gOutgoing.clear();
+        gOutgoingBytes = 0;
+    }
     SignalInputLocked();
     return epoch;
 }
@@ -3036,6 +2961,7 @@ void ProcessQueuedInput()
         {
             ReleaseActiveInputState();
             SendWhiteboardStateToBrowser();
+            gLastMappingEpoch = 0;
         }
         else if (item.opcode == 1) ProcessInputMessage(item.payload);
         else if (item.opcode == 2)
@@ -3130,8 +3056,10 @@ bool ReadHttpRequest(SOCKET socket, std::string& request)
     request.clear();
     std::array<char, 2048> buffer{};
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (request.find("\r\n\r\n") == std::string::npos)
     {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         const int received =
             RecvSome(
                 socket,
@@ -3291,9 +3219,11 @@ bool ReadRawHttpRequest(
     request.clear();
     std::array<char, 2048> buffer{};
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (request.find("\r\n\r\n") ==
            std::string::npos)
     {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         const int received =
             RawRecvSome(
                 socket,
