@@ -1206,6 +1206,10 @@ std::string GetHeaderValue(const std::string& request, const std::string& wanted
 std::string MakeWebSocketAccept(const std::string& key)
 {
     constexpr char kGuid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    DWORD decodedLength = 0;
+    if (key.size() != 24 || !CryptStringToBinaryA(key.c_str(), static_cast<DWORD>(key.size()),
+            CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, nullptr, &decodedLength, nullptr, nullptr) ||
+        decodedLength != 16) return {};
     const std::string input = key + kGuid;
 
     BCRYPT_ALG_HANDLE algorithm = nullptr;
@@ -1578,7 +1582,9 @@ bool CaptureClipboardPng(std::vector<uint8_t>& png)
 bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
 {
     dibOut = nullptr;
-    if (!png || pngSize == 0 || pngSize > static_cast<size_t>(MAXDWORD) || !EnsureWicFactory())
+    constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!png || pngSize < sizeof(signature) || pngSize > kMaxImageBytes ||
+        std::memcmp(png, signature, sizeof(signature)) != 0 || !EnsureWicFactory())
     {
         return false;
     }
@@ -2028,6 +2034,8 @@ bool MapPenToTarget(
     }
 
     const HWND selectedTarget = gTargetWindow.load();
+    if (!selectedTarget || !IsWindow(selectedTarget) || !IsWindowVisible(selectedTarget) || IsIconic(selectedTarget))
+        return false;
 
     if (event.phase == 'd' ||
         !gPenDown ||
@@ -2488,7 +2496,9 @@ void InjectTouchMouse(const InputEvent& event, POINT point, HWND target)
     {
         if (gTouchDown)
         {
-            return;
+            SendMouseButton(MOUSEEVENTF_LEFTUP);
+            gTouchDown = false;
+            gActiveTouchPointer = -1;
         }
         if (!gScreenRectActive.load(std::memory_order_relaxed))
         {
@@ -3848,7 +3858,7 @@ HBITMAP CaptureMappingBitmap(const RECT& mapping)
 {
     const int width = mapping.right - mapping.left;
     const int height = mapping.bottom - mapping.top;
-    if (width <= 0 || height <= 0)
+    if (width <= 0 || height <= 0 || uint64_t(width) * height > 32ull * 1024 * 1024)
     {
         return nullptr;
     }
@@ -4846,6 +4856,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_DISPLAYCHANGE:
+        ReleaseActiveInputState();
         RefreshVirtualDesktopGeometry();
         return 0;
 
