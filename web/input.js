@@ -6,6 +6,12 @@
     var stretchMapping = document.getElementById('stretchMapping');
     var dot = document.getElementById('dot');
     var statusText = document.getElementById('statusText');
+    var statusLatency = document.getElementById('statusLatency');
+    var connectionDetail = document.getElementById('connectionDetail');
+    var settingsToggle = document.getElementById('settingsToggle');
+    var settingsPanel = document.getElementById('settingsPanel');
+    var fingerHint = document.getElementById('fingerHint');
+    var markupSizeValue = document.getElementById('markupSizeValue');
     var fingerDraw = document.getElementById('fingerDraw');
     var fingerMouse = document.getElementById('fingerMouse');
     var pinchZoom = document.getElementById('pinchZoom');
@@ -87,6 +93,10 @@
     var FINGER_MOUSE_DELAY_MS = 120;
 
     var markupImage = null;
+    var markupSending = false;
+    var markupGeneration = 0;
+    var layoutFrame = 0;
+    var connectionLive = false;
     var markupDrawing = false;
     var markupPointerId = null;
     var markupLastX = 0;
@@ -295,11 +305,53 @@
     });
 
     function applyWhiteboardUiState(active) {
-        if (whiteboardMode.checked !== active) resetInputState();
+        var changed = document.body.classList.contains('whiteboard-active') !== active;
+        if (changed) {
+            resetInputState();
+            latestTelemetry = null;
+            cursor.style.display = 'none';
+        }
         whiteboardMode.checked = active;
-        document.body.classList.toggle(
-            'whiteboard-active',
-            active);
+        document.body.classList.toggle('whiteboard-active', active);
+        updateActionAvailability();
+        if (changed) refreshLayout();
+    }
+
+    function updateFingerHint() {
+        fingerHint.textContent = fingerDraw.checked ? 'Finger inks' :
+            fingerMouse.checked ? 'Finger controls mouse' : 'Gestures only';
+    }
+
+    function setSettingsOpen(open) {
+        if (settingsPanel.hidden === !open) return;
+        sendCommand('release');
+        resetInputState();
+        settingsPanel.hidden = !open;
+        settingsToggle.setAttribute('aria-expanded', String(open));
+        refreshLayout();
+    }
+
+    settingsToggle.addEventListener('click', function () {
+        setSettingsOpen(settingsPanel.hidden);
+    });
+    fingerDraw.addEventListener('change', updateFingerHint);
+    fingerMouse.addEventListener('change', updateFingerHint);
+    updateFingerHint();
+
+    function refreshLayout() {
+        if (layoutFrame) cancelAnimationFrame(layoutFrame);
+        layoutFrame = requestAnimationFrame(function () {
+            layoutFrame = 0;
+            refreshPadRect();
+            fitMarkupCanvas();
+        });
+    }
+
+    function updateActionAvailability() {
+        whiteboardMode.disabled = !connectionLive;
+        whiteboardClip.disabled = !connectionLive || !whiteboardMode.checked;
+        whiteboardClear.disabled = !connectionLive || !whiteboardMode.checked;
+        markupSend.disabled = !connectionLive || !markupImage || markupSending;
     }
 
     function parseHexColor(value) {
@@ -370,13 +422,11 @@
     });
 
     whiteboardClip.addEventListener('click', function () {
-        sendCommand('whiteboard,clip');
-        showGestureToast('CLIPPED TO PC');
+        if (sendLive('cmd,whiteboard,clip', false)) showGestureToast('CLIP REQUESTED');
     });
 
     whiteboardClear.addEventListener('click', function () {
-        sendCommand('whiteboard,clear');
-        showGestureToast('INK CLEARED');
+        if (sendLive('cmd,whiteboard,clear', false)) showGestureToast('CLEAR REQUESTED');
     });
 
     document.addEventListener('visibilitychange', function () {
@@ -436,8 +486,15 @@
     });
 
     function setConnection(isLive, text) {
+        connectionLive = isLive;
         dot.classList.toggle('live', isLive);
-        statusText.textContent = text;
+        var label = isLive ? 'Connected' :
+            text === 'Connecting…' ? 'Connecting…' : 'Disconnected';
+        if (statusText.textContent !== label) statusText.textContent = label;
+        var latency = isLive && Number.isFinite(roundTripMs) ? Math.round(roundTripMs) + ' ms' : '';
+        if (statusLatency.textContent !== latency) statusLatency.textContent = latency;
+        connectionDetail.textContent = text;
+        updateActionAvailability();
     }
 
     function resetInputState() {
@@ -556,12 +613,12 @@
             return;
         }
         var rect = markupStage.getBoundingClientRect();
-        var availableWidth = Math.max(1, rect.width - 12);
-        var availableHeight = Math.max(1, rect.height - 12);
+        var style = getComputedStyle(markupStage);
+        var availableWidth = Math.max(1, rect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+        var availableHeight = Math.max(1, rect.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
         var scale = Math.min(
             availableWidth / markupCanvas.width,
-            availableHeight / markupCanvas.height,
-            1);
+            availableHeight / markupCanvas.height);
         markupCanvas.style.width =
             Math.max(1, Math.round(markupCanvas.width * scale)) + 'px';
         markupCanvas.style.height =
@@ -579,15 +636,20 @@
     }
 
     function openMarkupImage(buffer) {
+        var generation = ++markupGeneration;
         var blob = new Blob([buffer], { type: 'image/png' });
         var url = URL.createObjectURL(blob);
         var image = new Image();
 
         image.onload = function () {
             URL.revokeObjectURL(url);
+            if (generation !== markupGeneration) return;
             sendCommand('release');
             resetInputState();
             markupImage = image;
+            markupSending = false;
+            markupSend.textContent = 'Send back';
+            updateActionAvailability();
             markupCanvas.width = image.naturalWidth;
             markupCanvas.height = image.naturalHeight;
             redrawMarkupBase();
@@ -597,7 +659,7 @@
             pad.style.display = 'none';
             markupView.style.display = 'flex';
             document.body.classList.add('markup-active');
-            requestAnimationFrame(fitMarkupCanvas);
+            refreshLayout();
             showGestureToast('CLIP READY');
         };
 
@@ -610,13 +672,19 @@
     }
 
     function closeMarkup() {
+        ++markupGeneration;
+        markupSending = false;
+        markupImage = null;
+        markupSend.textContent = 'Send back';
+        updateActionAvailability();
+        resetMarkupStroke();
         markupDrawing = false;
         markupPointerId = null;
         markupRect = null;
         markupView.style.display = 'none';
         document.body.classList.remove('markup-active');
         pad.style.display = '';
-        refreshPadRect();
+        refreshLayout();
     }
 
     function canDrawMarkup(event) {
@@ -1076,33 +1144,63 @@
 
     markupClose.addEventListener('click', closeMarkup);
 
+    markupSize.addEventListener('input', function () {
+        markupSizeValue.textContent = markupSize.value;
+    });
+    markupSizeValue.textContent = markupSize.value;
+
     markupSend.addEventListener('click', function () {
-        if (!socket || socket.readyState !== WebSocket.OPEN || !markupCanvas.width) {
-            showGestureToast('NOT CONNECTED');
-            return;
+        if (!connectionLive || !socket || socket.readyState !== WebSocket.OPEN ||
+            !markupImage || markupSending) return;
+
+        var destination = socket;
+        var generation = markupGeneration;
+        markupSending = true;
+        markupSend.textContent = 'Sending…';
+        updateActionAvailability();
+
+        function finish(message) {
+            if (generation !== markupGeneration) return;
+            markupSending = false;
+            markupSend.textContent = 'Send back';
+            updateActionAvailability();
+            showGestureToast(message);
         }
 
-        markupCanvas.toBlob(function (blob) {
-            if (!blob) {
-                showGestureToast('EXPORT ERROR');
-                return;
-            }
-            var destination = socket;
-            blob.arrayBuffer().then(function (buffer) {
-                if (!destination || destination !== socket || destination.readyState !== WebSocket.OPEN) {
-                    showGestureToast('NOT CONNECTED'); return;
-                }
-                if (buffer.byteLength > 32 * 1024 * 1024 || destination.bufferedAmount > MAX_MOVE_BACKLOG) {
-                    showGestureToast('IMAGE TOO LARGE OR CONNECTION BUSY'); return;
-                }
-                destination.send(buffer);
-                showGestureToast('SENT TO PC');
-            }).catch(function () { showGestureToast('EXPORT ERROR'); });
-        }, 'image/png');
+        try {
+            markupCanvas.toBlob(function (blob) {
+                if (generation !== markupGeneration) return;
+                if (!blob) { finish('EXPORT ERROR'); return; }
+                if (blob.size > 32 * 1024 * 1024) { finish('IMAGE TOO LARGE'); return; }
+                blob.arrayBuffer().then(function (buffer) {
+                    if (generation !== markupGeneration) return;
+                    if (destination !== socket || destination.readyState !== WebSocket.OPEN) {
+                        finish('NOT CONNECTED'); return;
+                    }
+                    if (destination.bufferedAmount > MAX_MOVE_BACKLOG) {
+                        finish('CONNECTION BUSY — RETRY'); return;
+                    }
+                    destination.send(buffer);
+                    finish('IMAGE SENT');
+                }).catch(function () { finish('EXPORT OR SEND ERROR'); });
+            }, 'image/png');
+        } catch (_) {
+            finish('EXPORT ERROR');
+        }
     });
 
     function refreshPadRect() {
-        padRect = pad.getBoundingClientRect();
+        var next = pad.getBoundingClientRect();
+        if (padRect && (next.left !== padRect.left || next.top !== padRect.top ||
+                next.width !== padRect.width || next.height !== padRect.height)) {
+            if (penActive || activeTouchId !== null || touchGesture.size || pendingFingerDown) {
+                sendCommand('release');
+                resetInputState();
+            }
+            latestTelemetry = null;
+            cursor.style.display = 'none';
+        }
+        padRect = next;
         var rect = mappingRect();
         mappingOutline.hidden = !targetAspect || stretchMapping.checked;
         mappingOutline.style.left = (rect.left - padRect.left) + 'px';
@@ -1149,6 +1247,7 @@
         var outputPressure = type === 'pen' ? mappedPressure(rawPressure) : rawPressure;
         if (type === 'pen' && rawPressure > peakPressure) {
             peakPressure = rawPressure;
+            usePeak.disabled = peakPressure <= 0.05;
         }
         deviceText.textContent = type === 'pen' ? 'Apple Pencil / pen' : type;
         pressureMetric.textContent = rawPressure.toFixed(3) + ' → ' + outputPressure.toFixed(3);
@@ -2163,19 +2262,18 @@
         requestAnimationFrame(telemetryFrame);
     }
 
-    window.addEventListener('resize', function () {
-        refreshPadRect();
-        fitMarkupCanvas();
-    });
+    window.addEventListener('resize', refreshLayout);
     window.addEventListener('orientationchange', function () {
-        setTimeout(function () {
-            refreshPadRect();
-            markupRect = null;
-            fitMarkupCanvas();
-        }, 50);
+        setTimeout(refreshLayout, 50);
     });
+    if (typeof ResizeObserver === 'function') {
+        var layoutObserver = new ResizeObserver(refreshLayout);
+        layoutObserver.observe(pad);
+        layoutObserver.observe(markupStage);
+    }
 
     applyWhiteboardUiState(false);
+    updateActionAvailability();
     refreshPadRect();
     requestAnimationFrame(telemetryFrame);
 
