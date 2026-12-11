@@ -101,7 +101,9 @@
     var markupTouchType = null;
 
     function loadNumber(key, fallback) {
-        var value = Number(localStorage.getItem(key));
+        var stored = localStorage.getItem(key);
+        if (stored === null) return fallback;
+        var value = Number(stored);
         return Number.isFinite(value) ? value : fallback;
     }
 
@@ -533,6 +535,8 @@
                 }
                 return;
             }
+            sendCommand('release');
+            resetRemoteInput();
             openMarkupImage(event.data);
         });
     }
@@ -1138,8 +1142,9 @@
             '  gap≤' + strokeMaxGapMs.toFixed(0) + 'ms';
 
         cursor.style.display = 'block';
-        cursor.style.left = (sample.clientX - padRect.left) + 'px';
-        cursor.style.top = (sample.clientY - padRect.top) + 'px';
+        var surface = pad.getBoundingClientRect();
+        cursor.style.left = (sample.clientX - surface.left) + 'px';
+        cursor.style.top = (sample.clientY - surface.top) + 'px';
         var p = outputPressure;
         var scale = 0.8 + p * 0.8;
         cursor.style.transform = 'scale(' + scale.toFixed(2) + ')';
@@ -2136,6 +2141,9 @@
     }
 
     window.addEventListener('resize', function () {
+        if (penActive || activeTouchId !== null || nativeGestureActive) {
+            sendCommand('release'); resetRemoteInput();
+        }
         refreshPadRect();
         fitMarkupCanvas();
     });
