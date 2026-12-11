@@ -2816,8 +2816,10 @@ void DrawWhiteboardInput(const InputEvent& event)
     std::lock_guard lock(gWhiteboardMutex);
     if (gWhiteboardSegments.size() >= 250000)
     {
+        if (gWhiteboardStrokeActive || event.phase == 'd')
+            PostStatus(L"Whiteboard history limit reached. Clear ink to continue.");
         gWhiteboardStrokeActive = false;
-        return; // Explicit clear is required before accepting more ink.
+        return;
     }
 
     const int baseSize =
@@ -3658,11 +3660,80 @@ void ServerMain()
 }
 
 
+void PaintInkSegment(HDC dc, const WhiteboardSegment& segment, int width, int height)
+{
+    const int x1 = static_cast<int>(std::lround(segment.x1 * (width - 1)));
+    const int y1 = static_cast<int>(std::lround(segment.y1 * (height - 1)));
+    const int x2 = static_cast<int>(std::lround(segment.x2 * (width - 1)));
+    const int y2 = static_cast<int>(std::lround(segment.y2 * (height - 1)));
+    HPEN pen = CreatePen(PS_SOLID, segment.width, segment.color);
+    if (!pen) return;
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    if (x1 == x2 && y1 == y2)
+    {
+        HBRUSH brush = CreateSolidBrush(segment.color);
+        if (brush)
+        {
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            Ellipse(dc, x1 - segment.width / 2, y1 - segment.width / 2,
+                    x1 + segment.width / 2 + 1, y1 + segment.width / 2 + 1);
+            SelectObject(dc, oldBrush);
+            DeleteObject(brush);
+        }
+    }
+    else
+    {
+        MoveToEx(dc, x1, y1, nullptr);
+        LineTo(dc, x2, y2);
+    }
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+void DestroyInkSurface()
+{
+    if (gInkDc && gInkOldBitmap) SelectObject(gInkDc, gInkOldBitmap);
+    if (gInkBitmap) DeleteObject(gInkBitmap);
+    if (gInkDc) DeleteDC(gInkDc);
+    gInkDc = nullptr;
+    gInkBitmap = nullptr;
+    gInkOldBitmap = nullptr;
+    gInkWidth = gInkHeight = 0;
+    gInkRendered = 0;
+}
+
+bool UpdateInkSurface(HDC target, int width, int height)
+{
+    if (!gInkDc || width != gInkWidth || height != gInkHeight ||
+        gInkRendered > gWhiteboardSegments.size())
+    {
+        DestroyInkSurface();
+        if (width <= 0 || height <= 0 || uint64_t(width) * height > 32ull * 1024 * 1024)
+            return false;
+        gInkDc = CreateCompatibleDC(target);
+        gInkBitmap = CreateCompatibleBitmap(target, width, height);
+        if (!gInkDc || !gInkBitmap) { DestroyInkSurface(); return false; }
+        gInkOldBitmap = SelectObject(gInkDc, gInkBitmap);
+        if (!gInkOldBitmap || gInkOldBitmap == HGDI_ERROR)
+        { gInkOldBitmap = nullptr; DestroyInkSurface(); return false; }
+        RECT rect{0, 0, width, height};
+        HBRUSH background = CreateSolidBrush(RGB(1, 2, 3));
+        if (!background) { DestroyInkSurface(); return false; }
+        FillRect(gInkDc, &rect, background);
+        DeleteObject(background);
+        gInkWidth = width;
+        gInkHeight = height;
+    }
+    while (gInkRendered < gWhiteboardSegments.size())
+        PaintInkSegment(gInkDc, gWhiteboardSegments[gInkRendered++], width, height);
+    return true;
+}
+
 LRESULT CALLBACK WhiteboardProc(
     HWND hwnd,
     UINT message,
-    WPARAM,
-    LPARAM)
+    WPARAM wParam,
+    LPARAM lParam)
 {
     switch (message)
     {
@@ -3680,13 +3751,20 @@ LRESULT CALLBACK WhiteboardProc(
         RECT rect{};
         GetClientRect(hwnd, &rect);
 
-        const COLORREF keyColor = RGB(1, 2, 3);
-        HBRUSH background = CreateSolidBrush(keyColor);
-        FillRect(dc, &rect, background);
-        DeleteObject(background);
-
         const int width = std::max(1L, rect.right - rect.left);
         const int height = std::max(1L, rect.bottom - rect.top);
+        {
+            std::lock_guard lock(gWhiteboardMutex);
+            if (UpdateInkSurface(dc, width, height))
+                BitBlt(dc, 0, 0, width, height, gInkDc, 0, 0, SRCCOPY);
+            else
+            {
+                HBRUSH background = CreateSolidBrush(RGB(1, 2, 3));
+                if (background) { FillRect(dc, &rect, background); DeleteObject(background); }
+                for (const auto& segment : gWhiteboardSegments)
+                    PaintInkSegment(dc, segment, width, height);
+            }
+        }
 
         HPEN modePen = CreatePen(PS_SOLID, 2, RGB(255, 65, 180));
         HGDIOBJ oldModePen = SelectObject(dc, modePen);
@@ -3700,61 +3778,17 @@ LRESULT CALLBACK WhiteboardProc(
         SetTextColor(dc, RGB(255, 65, 180));
         TextOutW(dc, 10, 8, L"WHITEBOARD", 10);
 
-        std::lock_guard lock(gWhiteboardMutex);
-        for (const WhiteboardSegment& segment : gWhiteboardSegments)
-        {
-            HPEN pen = CreatePen(
-                PS_SOLID,
-                segment.width,
-                segment.color);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-
-            const int x1 =
-                static_cast<int>(std::lround(
-                    segment.x1 * static_cast<double>(width - 1)));
-            const int y1 =
-                static_cast<int>(std::lround(
-                    segment.y1 * static_cast<double>(height - 1)));
-            const int x2 =
-                static_cast<int>(std::lround(
-                    segment.x2 * static_cast<double>(width - 1)));
-            const int y2 =
-                static_cast<int>(std::lround(
-                    segment.y2 * static_cast<double>(height - 1)));
-
-            if (x1 == x2 && y1 == y2)
-            {
-                HGDIOBJ oldBrush =
-                    SelectObject(dc, CreateSolidBrush(segment.color));
-                Ellipse(
-                    dc,
-                    x1 - segment.width / 2,
-                    y1 - segment.width / 2,
-                    x1 + segment.width / 2 + 1,
-                    y1 + segment.width / 2 + 1);
-                HGDIOBJ brush = SelectObject(dc, oldBrush);
-                DeleteObject(brush);
-            }
-            else
-            {
-                MoveToEx(dc, x1, y1, nullptr);
-                LineTo(dc, x2, y2);
-            }
-
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
-        }
-
         EndPaint(hwnd, &paint);
         return 0;
     }
     }
 
-    return DefWindowProcW(hwnd, message, 0, 0);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void DestroyWhiteboardOverlay()
 {
+    DestroyInkSurface();
     if (gWhiteboardWindow)
     {
         HWND window = gWhiteboardWindow;
@@ -3817,6 +3851,9 @@ void UpdateWhiteboardOverlay()
             LWA_COLORKEY);
     }
 
+    RECT current{};
+    if (IsWindowVisible(gWhiteboardWindow) && GetWindowRect(gWhiteboardWindow, &current) &&
+        EqualRect(&current, &mapping)) return;
     SetWindowPos(
         gWhiteboardWindow,
         HWND_TOPMOST,
@@ -3867,6 +3904,7 @@ void ClearWhiteboardInk()
         std::lock_guard lock(gWhiteboardMutex);
         gWhiteboardSegments.clear();
         gWhiteboardStrokeActive = false;
+        DestroyInkSurface();
     }
 
     if (gWhiteboardWindow)
@@ -3918,51 +3956,8 @@ HBITMAP CaptureMappingBitmap(const RECT& mapping)
     if (copied)
     {
         std::lock_guard lock(gWhiteboardMutex);
-        for (const WhiteboardSegment& segment : gWhiteboardSegments)
-        {
-            HPEN pen = CreatePen(
-                PS_SOLID,
-                segment.width,
-                segment.color);
-            HGDIOBJ oldPen = SelectObject(memoryDc, pen);
-
-            const int x1 =
-                static_cast<int>(std::lround(
-                    segment.x1 * static_cast<double>(width - 1)));
-            const int y1 =
-                static_cast<int>(std::lround(
-                    segment.y1 * static_cast<double>(height - 1)));
-            const int x2 =
-                static_cast<int>(std::lround(
-                    segment.x2 * static_cast<double>(width - 1)));
-            const int y2 =
-                static_cast<int>(std::lround(
-                    segment.y2 * static_cast<double>(height - 1)));
-
-            if (x1 == x2 && y1 == y2)
-            {
-                HGDIOBJ oldBrush =
-                    SelectObject(
-                        memoryDc,
-                        CreateSolidBrush(segment.color));
-                Ellipse(
-                    memoryDc,
-                    x1 - segment.width / 2,
-                    y1 - segment.width / 2,
-                    x1 + segment.width / 2 + 1,
-                    y1 + segment.width / 2 + 1);
-                HGDIOBJ brush = SelectObject(memoryDc, oldBrush);
-                DeleteObject(brush);
-            }
-            else
-            {
-                MoveToEx(memoryDc, x1, y1, nullptr);
-                LineTo(memoryDc, x2, y2);
-            }
-
-            SelectObject(memoryDc, oldPen);
-            DeleteObject(pen);
-        }
+        for (const auto& segment : gWhiteboardSegments)
+            PaintInkSegment(memoryDc, segment, width, height);
     }
 
     SelectObject(memoryDc, oldBitmap);
