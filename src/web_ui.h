@@ -356,6 +356,7 @@ body.whiteboard-active #pressure::before {
     <label class="toggle"><input id="fingerMouse" type="checkbox"> Finger mouse</label>
     <label class="toggle"><input id="pinchZoom" type="checkbox"> Pinch zoom</label>
     <label class="toggle"><input id="rotateGesture" type="checkbox"> Rotate</label>
+    <label class="toggle"><input id="preserveAspect" type="checkbox" checked> Fit aspect</label>
     <label class="toggle"><input id="keepAwake" type="checkbox"> Keep awake</label>
     <label class="toggle"><input id="whiteboardMode" type="checkbox"> Whiteboard</label>
     <span id="whiteboardTools" class="whiteboard-tools">
@@ -409,6 +410,7 @@ body.whiteboard-active #pressure::before {
 </section>
 
 <main id="pad" aria-label="Pencil input surface">
+    <div id="mappingOutline" style="position:absolute;pointer-events:none;border:1px dashed #63748b;box-sizing:border-box;display:none"></div>
     <div id="cursor"></div>
     <div id="pressure">Touch with Apple Pencil to begin</div>
 </main>
@@ -418,6 +420,16 @@ body.whiteboard-active #pressure::before {
     'use strict';
 
     var pad = document.getElementById('pad');
+    var preserveAspect = document.getElementById('preserveAspect');
+    var mappingOutline = document.getElementById('mappingOutline');
+    var mappingAspect = 0;
+    preserveAspect.checked = localStorage.getItem('pencilbridge.preserveAspect') !== '0';
+    preserveAspect.addEventListener('change', function () {
+        sendCommand('release');
+        resetRemoteInput();
+        localStorage.setItem('pencilbridge.preserveAspect', preserveAspect.checked ? '1' : '0');
+        refreshPadRect();
+    });
     var dot = document.getElementById('dot');
     var statusText = document.getElementById('statusText');
     var fingerDraw = document.getElementById('fingerDraw');
@@ -457,6 +469,10 @@ body.whiteboard-active #pressure::before {
     var markupSend = document.getElementById('markupSend');
 
     var socket = null;
+    var heartbeatTimer = null;
+    var lastHeartbeat = 0;
+    var roundTripMs = null;
+    var pageActive = true;
     var reconnectTimer = null;
     var activeTouchId = null;
     var penActive = false;
@@ -779,6 +795,8 @@ body.whiteboard-active #pressure::before {
                 acquireWakeLock();
             }
         } else {
+            sendCommand('release');
+            resetRemoteInput();
             wakeLock = null;
             if (wakeFallbackStream) {
                 wakeFallbackVideo.pause();
@@ -832,7 +850,35 @@ body.whiteboard-active #pressure::before {
         statusText.textContent = text;
     }
 
+    function resetRemoteInput() {
+        clearPendingFingerTimer();
+        pendingFingerDown = pendingFingerMode = activeFingerSample = activeFingerMode = null;
+        activeTouchId = nativePadStylusId = null;
+        penActive = false;
+        lastInputTime = 0;
+        touchGesture.clear();
+        touchGestureMaxCount = 0;
+        touchGestureStart = 0;
+        touchGestureMoved = touchGestureCancelled = nativeGestureActive = false;
+        pinchLastDistance = null;
+        pinchWheelAccumulator = 0;
+    }
+
+    function sendBounded(payload, isMove) {
+        if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+        // Drop only intermediate samples while congested; never silently drop DOWN/UP.
+        if (isMove && socket.bufferedAmount > 8192) return false;
+        if (socket.bufferedAmount > 65536) {
+            socket.close(4000, 'Input backlog');
+            setConnection(false, 'Network backlog — reconnecting');
+            return false;
+        }
+        try { socket.send(payload); return true; }
+        catch (_) { socket.close(); return false; }
+    }
+
     function connect() {
+        if (!pageActive) return;
         clearTimeout(reconnectTimer);
         setConnection(false, 'Connecting…');
 
@@ -848,14 +894,31 @@ body.whiteboard-active #pressure::before {
             return;
         }
 
+        var current = socket;
         socket.addEventListener('open', function () {
+            if (socket !== current) return;
+            resetRemoteInput();
             setConnection(true, 'Connected');
             sendWhiteboardBrushSettings();
+            clearInterval(heartbeatTimer);
+            lastHeartbeat = performance.now();
+            sendCommand('heartbeat');
+            heartbeatTimer = setInterval(function () {
+                if (socket !== current || current.readyState !== WebSocket.OPEN) return;
+                lastHeartbeat = performance.now();
+                sendCommand('heartbeat');
+            }, 5000);
         });
 
         socket.addEventListener('close', function () {
+            if (socket !== current) return;
+            clearInterval(heartbeatTimer);
+            resetRemoteInput();
+            roundTripMs = null;
+            mappingAspect = 0;
+            refreshPadRect();
             setConnection(false, 'Disconnected — retrying');
-            reconnectTimer = setTimeout(connect, 1200);
+            if (pageActive) reconnectTimer = setTimeout(connect, 1200);
         });
 
         socket.addEventListener('error', function () {
@@ -863,8 +926,23 @@ body.whiteboard-active #pressure::before {
         });
 
         socket.addEventListener('message', function (event) {
+            if (socket !== current) return;
             if (typeof event.data === 'string') {
                 var parts = event.data.split(',');
+                if (event.data === 'state,heartbeat') {
+                    roundTripMs = Math.round(performance.now() - lastHeartbeat);
+                    setConnection(true, 'Connected · RTT ' + roundTripMs + ' ms');
+                    return;
+                }
+                if (parts.length === 4 && parts[0] === 'state' && parts[1] === 'mapping') {
+                    var aspect = Number(parts[2]) / Number(parts[3]);
+                    if (Number.isFinite(aspect) && aspect > 0 && aspect !== mappingAspect) {
+                        if (preserveAspect.checked) { sendCommand('release'); resetRemoteInput(); }
+                        mappingAspect = aspect;
+                        refreshPadRect();
+                    }
+                    return;
+                }
                 if (parts.length === 3 &&
                     parts[0] === 'state' &&
                     parts[1] === 'whiteboard') {
@@ -1408,20 +1486,34 @@ body.whiteboard-active #pressure::before {
             return;
         }
 
+        var exportSocket = socket;
+        sendCommand('release');
+        resetRemoteInput();
         markupCanvas.toBlob(function (blob) {
             if (!blob) {
                 showGestureToast('EXPORT ERROR');
                 return;
             }
             blob.arrayBuffer().then(function (buffer) {
-                socket.send(buffer);
-                showGestureToast('SENT TO PC');
+                if (socket !== exportSocket || buffer.byteLength > 32 * 1024 * 1024 ||
+                    !sendBounded(buffer, false)) { showGestureToast('EXPORT FAILED'); return; }
+                showGestureToast('QUEUED FOR PC');
             });
         }, 'image/png');
     });
 
     function refreshPadRect() {
-        padRect = pad.getBoundingClientRect();
+        var full = pad.getBoundingClientRect();
+        var width = full.width, height = full.height;
+        if (preserveAspect.checked && mappingAspect > 0 && width > 0 && height > 0) {
+            if (width / height > mappingAspect) width = height * mappingAspect;
+            else height = width / mappingAspect;
+        }
+        var left = (full.width - width) / 2, top = (full.height - height) / 2;
+        padRect = { left: full.left + left, top: full.top + top, width: width, height: height };
+        mappingOutline.style.cssText = 'position:absolute;pointer-events:none;border:1px dashed #63748b;box-sizing:border-box;' +
+            'left:' + left + 'px;top:' + top + 'px;width:' + width + 'px;height:' + height + 'px;' +
+            'display:' + (preserveAspect.checked && mappingAspect > 0 ? 'block' : 'none');
     }
 
     function normalized(event) {
@@ -1542,7 +1634,7 @@ body.whiteboard-active #pressure::before {
         if (!socket || socket.readyState !== WebSocket.OPEN) {
             return;
         }
-        socket.send('cmd,' + command);
+        if (!sendBounded('cmd,' + command, false)) return;
         if (command === 'undo' || command === 'redo') {
             showGestureToast(command === 'undo' ? 'UNDO' : 'REDO');
         }
@@ -1601,7 +1693,7 @@ body.whiteboard-active #pressure::before {
         }
 
         var point = normalized(sample);
-        socket.send([
+        sendBounded([
             'g',
             phase,
             point.x.toFixed(6),
@@ -1610,7 +1702,7 @@ body.whiteboard-active #pressure::before {
             '0',
             '0',
             String(sample.pointerId || 0)
-        ].join(','));
+        ].join(','), phase === 'm');
     }
 
     function twoFingerEntries() {
@@ -1649,11 +1741,11 @@ body.whiteboard-active #pressure::before {
             clientY: centerY
         });
 
-        socket.send(
+        sendBounded(
             'cmd,zoom,' +
             String(steps) + ',' +
             point.x.toFixed(6) + ',' +
-            point.y.toFixed(6));
+            point.y.toFixed(6), true);
     }
 
     function updatePinchZoom() {
@@ -2031,7 +2123,7 @@ body.whiteboard-active #pressure::before {
             String(event.pointerId || 0)
         ].join(',');
 
-        socket.send(message);
+        sendBounded(message, phase === 'm' || phase === 'h');
 
         if (penLike && (phase === 'u' || phase === 'c')) {
             penActive = false;
@@ -2086,6 +2178,11 @@ body.whiteboard-active #pressure::before {
     }, { passive: false });
 
     pad.addEventListener('pointermove', function (event) {
+        if (event.pointerType === 'pen' && !penActive && !event.buttons && !event.pressure &&
+            nativePadStylusId === null) {
+            sendEvent(event, 'h');
+            return;
+        }
         if (useNativeIosTouchInk) {
             return;
         }
@@ -2121,8 +2218,14 @@ body.whiteboard-active #pressure::before {
         }
 
         event.preventDefault();
-        sendEvent(event, 'm');
+        var samples = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [];
+        if (!samples.length) samples = [event];
+        for (var i = 0; i < samples.length; i++) sendEvent(samples[i], 'm');
     }, { passive: false });
+
+    pad.addEventListener('pointerleave', function (event) {
+        if (event.pointerType === 'pen' && !penActive) sendCommand('release');
+    });
 
     window.addEventListener('pointerup', function (event) {
         if (useNativeIosTouchInk || markupDrawing) {
@@ -2466,6 +2569,10 @@ body.whiteboard-active #pressure::before {
     requestAnimationFrame(telemetryFrame);
 
     window.addEventListener('pagehide', function () {
+        pageActive = false;
+        clearTimeout(reconnectTimer);
+        clearInterval(heartbeatTimer);
+        sendCommand('release');
         resetMarkupStroke();
         cancelActiveFinger();
         nativePadStylusId = null;
@@ -2476,6 +2583,9 @@ body.whiteboard-active #pressure::before {
         }
     });
 
+    window.addEventListener('pageshow', function (event) {
+        if (event.persisted) { pageActive = true; connect(); }
+    });
     connect();
 }());
 </script>
