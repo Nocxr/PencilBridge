@@ -71,7 +71,7 @@ constexpr int ID_URL_EDIT = 1020;
 constexpr int ID_ACTIVITY_EDIT = 1021;
 constexpr int ID_MAPPING_STATE = 1022;
 constexpr int kHostMinWidth = 540;
-constexpr int kHostMinHeight = 505;
+constexpr int kHostMinHeight = 450;
 constexpr UINT_PTR ID_ZONE_TRACK_TIMER = 2001;
 constexpr int kPort = 8765;
 constexpr wchar_t kZoneSelectClassName[] = L"PencilBridgeZoneSelect";
@@ -225,7 +225,7 @@ void AppendHostActivity(const std::wstring& message)
     SYSTEMTIME time{};
     GetLocalTime(&time);
     wchar_t stamp[16]{};
-    swprintf_s(stamp, L"%02u:%02u:%02u", static_cast<unsigned>(time.wHour),
+    std::swprintf(stamp, std::size(stamp), L"%02u:%02u:%02u", static_cast<unsigned>(time.wHour),
         static_cast<unsigned>(time.wMinute), static_cast<unsigned>(time.wSecond));
     gHostActivity.push_back(std::wstring(stamp) + L"  " + message);
     if (gHostActivity.size() > 24) gHostActivity.erase(gHostActivity.begin());
@@ -441,6 +441,9 @@ void RefreshWindows()
     gWindows.clear();
     SendMessageW(gTargetCombo, CB_RESETCONTENT, 0, 0);
     EnumWindows(EnumWindowsProc, 0);
+    // Preserve the original startup choice (topmost eligible window) when sorting.
+    const HWND preferred = previous ? previous :
+        !gWindowListInitialized && !gWindows.empty() ? gWindows.front().hwnd : nullptr;
     std::stable_sort(gWindows.begin(), gWindows.end(), [](const WindowEntry& a, const WindowEntry& b) {
         return CompareStringOrdinal(a.label.c_str(), -1, b.label.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     });
@@ -449,15 +452,10 @@ void RefreshWindows()
     for (size_t i = 0; i < gWindows.size(); ++i)
     {
         SendMessageW(gTargetCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(gWindows[i].label.c_str()));
-        if (gWindows[i].hwnd == previous)
+        if (gWindows[i].hwnd == preferred)
         {
             desiredIndex = static_cast<int>(i);
         }
-    }
-
-    if (desiredIndex < 0 && !gWindowListInitialized && !gWindows.empty())
-    {
-        desiredIndex = 0;
     }
 
     gWindowListInitialized = true;
@@ -3443,7 +3441,8 @@ void RebuildHostFonts(HWND hwnd)
     for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
     {
         HFONT font = IsHostHeading(GetDlgCtrlID(child)) ? gHostHeadingFont : gHostFont;
-        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        SendMessageW(child, WM_SETFONT, font ? reinterpret_cast<WPARAM>(font) :
+            reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
     }
     if (oldFont) DeleteObject(oldFont);
     if (oldHeading) DeleteObject(oldHeading);
@@ -3472,11 +3471,13 @@ void LayoutHost(HWND hwnd)
     if (!gHostReady) return;
     RECT client{};
     GetClientRect(hwnd, &client);
-    const int margin = HostDip(16), gap = HostDip(8);
+    const bool compact = client.bottom < HostDip(505);
+    const auto size = [&](int normal, int small) { return compact ? small : normal; };
+    const int margin = HostDip(size(16, 12)), gap = HostDip(size(8, 6));
     const int left = margin;
     const int right = std::max(left + 1, static_cast<int>(client.right) - margin);
     const int width = right - left;
-    int y = HostDip(12);
+    int y = HostDip(size(12, 8));
     auto place = [&](int id, int x, int top, int w, int h) {
         MoveWindow(GetDlgItem(hwnd, id), x, top, std::max(1, w), std::max(1, h), TRUE);
     };
@@ -3484,14 +3485,14 @@ void LayoutHost(HWND hwnd)
         place(id, left, y, width, HostDip(h));
         y += HostDip(h + after);
     };
-    const int row = HostDip(32);
-    full(ID_CONNECTION_STATE, 24, 3);
+    const int row = HostDip(size(32, 28));
+    full(ID_CONNECTION_STATE, size(24, 22), size(3, 2));
     const int copyWidth = HostDip(124);
     place(ID_URL_EDIT, left, y, width - copyWidth - gap, row);
     place(ID_COPY_ADDRESS, right - copyWidth, y, copyWidth, row);
-    y += row + HostDip(4);
-    full(ID_CONNECTION_HINT, 19, 12);
-    full(ID_TARGET_HEADING, 23, 3);
+    y += row + HostDip(size(4, 3));
+    full(ID_CONNECTION_HINT, size(19, 18), size(12, 8));
+    full(ID_TARGET_HEADING, size(23, 21), size(3, 2));
     const int refreshWidth = HostDip(84), focusWidth = HostDip(102);
     const int comboWidth = width - refreshWidth - focusWidth - 2 * gap;
     place(ID_TARGET_COMBO, left, y + HostDip(2), comboWidth, HostDip(300));
@@ -3506,18 +3507,18 @@ void LayoutHost(HWND hwnd)
         place(d, left + 2 * (third + gap), y, width - 2 * (third + gap), row);
     };
     three(ID_SELECT_ZONE_BUTTON, ID_SELECT_SCREEN_RECT_BUTTON, ID_CLEAR_ZONE_BUTTON);
-    y += row + HostDip(5);
-    full(ID_MAPPING_STATE, 21, 10);
-    full(ID_WHITEBOARD_HEADING, 23, 3);
+    y += row + HostDip(size(5, 3));
+    full(ID_MAPPING_STATE, size(21, 20), size(10, 6));
+    full(ID_WHITEBOARD_HEADING, size(23, 21), size(3, 2));
     three(ID_WHITEBOARD_TOGGLE, ID_WHITEBOARD_CLIP, ID_WHITEBOARD_CLEAR);
-    y += row + HostDip(10);
-    full(ID_CLIPBOARD_HEADING, 23, 3);
+    y += row + HostDip(size(10, 6));
+    full(ID_CLIPBOARD_HEADING, size(23, 21), size(3, 2));
     const int sendWidth = HostDip(170);
     place(ID_SEND_CLIPBOARD_BUTTON, left, y, sendWidth, row);
     place(ID_AUTO_CLIPBOARD_CHECK, left + sendWidth + gap, y, width - sendWidth - gap, row);
-    y += row + HostDip(4);
-    full(ID_CLIPBOARD_HINT, 19, 10);
-    full(ID_ACTIVITY_HEADING, 23, 3);
+    y += row + HostDip(size(4, 3));
+    full(ID_CLIPBOARD_HINT, size(19, 18), size(10, 6));
+    full(ID_ACTIVITY_HEADING, size(23, 21), size(3, 2));
     place(ID_ACTIVITY_EDIT, left, y, width, std::max(HostDip(42), static_cast<int>(client.bottom) - y - margin));
 }
 
@@ -3543,7 +3544,7 @@ void UpdateHostDashboard(HWND hwnd)
     const bool connected = gWebSocketClient.load() != INVALID_SOCKET;
     const bool listening = gListenSocket.load() != INVALID_SOCKET && !gServerFailed.load();
     SetHostText(GetDlgItem(hwnd, ID_CONNECTION_STATE),
-        connected ? L"Connected  |  Tablet input ready" :
+        connected ? L"Connected  |  iPad online" :
         gServerFailed.load() ? L"Server unavailable" :
         listening ? L"Waiting for iPad" : L"Starting server...");
     SetHostText(GetDlgItem(hwnd, ID_CONNECTION_HINT),
@@ -3575,8 +3576,9 @@ void UpdateHostDashboard(HWND hwnd)
     const bool imageAvailable = IsClipboardFormatAvailable(CF_BITMAP) ||
         IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB);
     SetHostEnabled(hwnd, ID_FOCUS_TARGET, targetExists);
-    SetHostEnabled(hwnd, ID_SELECT_ZONE_BUTTON, targetExists);
+    SetHostEnabled(hwnd, ID_SELECT_ZONE_BUTTON, targetExists && !IsIconic(target));
     SetHostEnabled(hwnd, ID_CLEAR_ZONE_BUTTON, screen || zone);
+    SetHostEnabled(hwnd, ID_WHITEBOARD_TOGGLE, mappingValid || gWhiteboardActive.load());
     SetHostEnabled(hwnd, ID_WHITEBOARD_CLIP, mappingValid && hasInk);
     SetHostEnabled(hwnd, ID_WHITEBOARD_CLEAR, hasInk);
     SetHostEnabled(hwnd, ID_SEND_CLIPBOARD_BUTTON, connected && imageAvailable);
@@ -3600,7 +3602,7 @@ void CopyHostAddress(HWND hwnd)
     std::memcpy(memory, address.data(), address.size() * sizeof(wchar_t));
     GlobalUnlock(data);
     if (!OpenClipboard(hwnd)) { GlobalFree(data); AppendHostActivity(L"Clipboard busy; try Copy address again."); return; }
-    const bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+    const bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data) != nullptr;
     CloseClipboard();
     if (!copied) GlobalFree(data);
     AppendHostActivity(copied ? L"iPad address copied to clipboard." : L"Could not copy address.");
@@ -3683,6 +3685,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (!gUrlText || !gTargetCombo || !gZoneText || !gWhiteboardToggle || !gAutoClipboardCheck || !gStatusText)
             return -1;
         RebuildHostFonts(hwnd);
+        SendMessageW(gUrlText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            MAKELPARAM(HostDip(6), HostDip(6)));
+        SendMessageW(gStatusText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            MAKELPARAM(HostDip(6), HostDip(6)));
         ApplyDarkWindowTheme(hwnd);
         gHostReady = true;
         LayoutHost(hwnd);
@@ -3717,6 +3723,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     {
         gHostDpi = HIWORD(wParam);
         RebuildHostFonts(hwnd);
+        SendMessageW(gUrlText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            MAKELPARAM(HostDip(6), HostDip(6)));
+        SendMessageW(gStatusText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            MAKELPARAM(HostDip(6), HostDip(6)));
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);
         SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
             suggested->right - suggested->left, suggested->bottom - suggested->top,
@@ -4009,7 +4019,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         0,
         kClassName,
         L"PencilBridge",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         hostRect.right - hostRect.left,

@@ -12,6 +12,12 @@ make run
 
 The host opens a normal Windows window and displays its LAN address, e.g. `http://192.168.1.42:8765`. Open it in iPad Safari and select a desktop target window or screen rectangle. Legacy `Build.ps1` and `Run.ps1` also work. See [BUILDING.md](BUILDING.md).
 
+## Windows host
+
+The address and live connection status remain at the top. **Copy address** copies the HTTP URL as text. Choose a window from the sorted target list, then use **Focus target** if you want to bring it forward. Select a window zone or screen rectangle for a smaller mapping; **Reset mapping** returns to the full selected window. The mapping line shows its current pixel dimensions.
+
+Whiteboard and image markup have separate control rows. **Send image to iPad** is available when an image is on the Windows clipboard and the iPad is connected. The recent Activity log records connection, clipboard, and input messages without replacing the connection indicator. The host supports Tab/Shift+Tab and scales with Windows monitor DPI.
+
 ## Features
 
 - Windows synthetic pen input: pressure, tilt, calibrated pressure curve, hover on compatible devices.

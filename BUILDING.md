@@ -24,6 +24,7 @@ Use the root Makefile and scripts as the standard for new C/C++ projects. Reposi
 Validation: run `make test` to build and run the focused input parser checks. No automated GUI or iPad tests are configured.
 
 Native acceptance:
+0. Windows host UI: resize to minimum and maximize; move between monitors at 100/150/200% DPI. Check keyboard Tab/Shift+Tab, Copy address, target selection without stealing focus, explicit Focus target, connection indicator, mapping dimensions, enabled/disabled controls and scrollable Activity log.
 1. Fresh checkout: `make run`, then `make install` and launch `pencilbridge`; the window and HTTP server must appear.
 2. Connect Safari, draw with pressure/tilt, test hover on capable hardware, finger/mouse/gesture input and target aspect ratio.
 3. Close or minimize the target mid-stroke, switch targets/whiteboard, background Safari, disconnect/reconnect, and verify no stuck input.
