@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <iterator>
 #include <cstdlib>
+#include <cwchar>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -57,6 +58,20 @@ constexpr int ID_SELECT_SCREEN_RECT_BUTTON = 1007;
 constexpr int ID_WHITEBOARD_TOGGLE = 1008;
 constexpr int ID_WHITEBOARD_CLIP = 1009;
 constexpr int ID_WHITEBOARD_CLEAR = 1010;
+constexpr int ID_COPY_ADDRESS = 1011;
+constexpr int ID_FOCUS_TARGET = 1012;
+constexpr int ID_CONNECTION_STATE = 1013;
+constexpr int ID_CONNECTION_HINT = 1014;
+constexpr int ID_TARGET_HEADING = 1015;
+constexpr int ID_WHITEBOARD_HEADING = 1016;
+constexpr int ID_CLIPBOARD_HEADING = 1017;
+constexpr int ID_CLIPBOARD_HINT = 1018;
+constexpr int ID_ACTIVITY_HEADING = 1019;
+constexpr int ID_URL_EDIT = 1020;
+constexpr int ID_ACTIVITY_EDIT = 1021;
+constexpr int ID_MAPPING_STATE = 1022;
+constexpr int kHostMinWidth = 540;
+constexpr int kHostMinHeight = 505;
 constexpr UINT_PTR ID_ZONE_TRACK_TIMER = 2001;
 constexpr int kPort = 8765;
 constexpr wchar_t kZoneSelectClassName[] = L"PencilBridgeZoneSelect";
@@ -83,6 +98,16 @@ HWND gWhiteboardToggle = nullptr;
 HINSTANCE gInstance = nullptr;
 HBRUSH gDarkBackgroundBrush = nullptr;
 HBRUSH gDarkControlBrush = nullptr;
+HFONT gHostFont = nullptr;
+HFONT gHostHeadingFont = nullptr;
+UINT gHostDpi = 96;
+std::vector<std::wstring> gHostActivity;
+bool gWindowListInitialized = false;
+bool gHostReady = false;
+std::atomic<bool> gServerFailed{false};
+constexpr COLORREF kMutedText = RGB(157, 168, 184);
+constexpr COLORREF kConnectedText = RGB(111, 218, 151);
+constexpr COLORREF kWarningText = RGB(246, 190, 111);
 
 constexpr COLORREF kDarkBackground = RGB(17, 19, 24);
 constexpr COLORREF kDarkControl = RGB(28, 32, 39);
@@ -189,9 +214,30 @@ struct GestureTouchState
 
 std::array<GestureTouchState, 4> gGestureTouches{};
 
-void ApplyDefaultFont(HWND hwnd)
+int HostDip(int value)
 {
-    SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    return MulDiv(value, static_cast<int>(gHostDpi), 96);
+}
+
+void AppendHostActivity(const std::wstring& message)
+{
+    if (!gStatusText || message.empty()) return;
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    wchar_t stamp[16]{};
+    swprintf_s(stamp, L"%02u:%02u:%02u", static_cast<unsigned>(time.wHour),
+        static_cast<unsigned>(time.wMinute), static_cast<unsigned>(time.wSecond));
+    gHostActivity.push_back(std::wstring(stamp) + L"  " + message);
+    if (gHostActivity.size() > 24) gHostActivity.erase(gHostActivity.begin());
+    std::wstring combined;
+    for (const auto& entry : gHostActivity)
+    {
+        if (!combined.empty()) combined += L"\r\n";
+        combined += entry;
+    }
+    SetWindowTextW(gStatusText, combined.c_str());
+    SendMessageW(gStatusText, EM_SETSEL, static_cast<WPARAM>(combined.size()), static_cast<LPARAM>(combined.size()));
+    SendMessageW(gStatusText, EM_SCROLLCARET, 0, 0);
 }
 
 void ApplyDarkWindowTheme(HWND hwnd)
@@ -298,7 +344,8 @@ std::wstring GetProcessName(HWND hwnd)
 
 BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM)
 {
-    if (hwnd == gMainWindow || !IsWindowVisible(hwnd))
+    if (hwnd == gMainWindow || !IsWindowVisible(hwnd) ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
     {
         return TRUE;
     }
@@ -331,6 +378,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM)
 
 void ReleaseActiveInputState();
 void ClearZone();
+void SetZoneStatusText();
 void UpdateZoneOutline();
 void BeginZoneSelection();
 void BeginScreenRectSelection();
@@ -381,10 +429,9 @@ void SelectComboIndex(int index, bool activate)
         ActivateTargetWindow(target);
     }
 
-    const std::wstring status =
-        (activate ? L"Armed target: " : L"Target: ") +
-        gWindows[static_cast<size_t>(index)].label;
-    SetWindowTextW(gStatusText, status.c_str());
+    SetZoneStatusText();
+    AppendHostActivity((activate ? L"Focused: " : L"Target: ") +
+        gWindows[static_cast<size_t>(index)].label);
 }
 
 void RefreshWindows()
@@ -394,6 +441,9 @@ void RefreshWindows()
     gWindows.clear();
     SendMessageW(gTargetCombo, CB_RESETCONTENT, 0, 0);
     EnumWindows(EnumWindowsProc, 0);
+    std::stable_sort(gWindows.begin(), gWindows.end(), [](const WindowEntry& a, const WindowEntry& b) {
+        return CompareStringOrdinal(a.label.c_str(), -1, b.label.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
 
     int desiredIndex = -1;
     for (size_t i = 0; i < gWindows.size(); ++i)
@@ -405,11 +455,12 @@ void RefreshWindows()
         }
     }
 
-    if (desiredIndex < 0 && !gWindows.empty())
+    if (desiredIndex < 0 && !gWindowListInitialized && !gWindows.empty())
     {
         desiredIndex = 0;
     }
 
+    gWindowListInitialized = true;
     if (desiredIndex >= 0)
     {
         SendMessageW(gTargetCombo, CB_SETCURSEL, desiredIndex, 0);
@@ -419,7 +470,9 @@ void RefreshWindows()
     {
         ReleaseActiveInputState();
         gTargetWindow.store(nullptr);
-        SetWindowTextW(gStatusText, L"No eligible target windows found.");
+        if (gZoneActive.load() && !gScreenRectActive.load()) ClearZone();
+        SetZoneStatusText();
+        AppendHostActivity(gWindows.empty() ? L"No eligible target windows found." : L"Choose a target window from the list.");
     }
 }
 
@@ -2256,12 +2309,14 @@ void ServerMain()
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
+        gServerFailed.store(true);
         PostStatus(L"Winsock startup failed.");
         return;
     }
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET)
     {
+        gServerFailed.store(true);
         PostStatus(L"Could not create listening socket.");
         WSACleanup();
         return;
@@ -2276,6 +2331,7 @@ void ServerMain()
     if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
         listen(listener, 8) == SOCKET_ERROR)
     {
+        gServerFailed.store(true);
         PostStatus(L"Could not listen on HTTP port 8765.");
         closesocket(listener);
         WSACleanup();
@@ -2358,6 +2414,7 @@ void ServerMain()
             closesocket(client);
         }
     }
+    if (gRunning.load()) gServerFailed.store(true);
     ShutdownOpenClientSockets();
     for (auto& worker : workers) worker.thread.join();
     const SOCKET current = gListenSocket.exchange(INVALID_SOCKET);
@@ -3367,169 +3424,330 @@ void StopServer()
     }
 }
 
+// Host controls use logical pixels and native keyboard behavior.
+bool IsHostHeading(int id)
+{
+    return id == ID_CONNECTION_STATE || id == ID_TARGET_HEADING ||
+        id == ID_WHITEBOARD_HEADING || id == ID_CLIPBOARD_HEADING || id == ID_ACTIVITY_HEADING;
+}
+
+void RebuildHostFonts(HWND hwnd)
+{
+    HFONT oldFont = gHostFont, oldHeading = gHostHeadingFont;
+    gHostFont = CreateFontW(-MulDiv(10, static_cast<int>(gHostDpi), 72), 0, 0, 0,
+        FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    gHostHeadingFont = CreateFontW(-MulDiv(11, static_cast<int>(gHostDpi), 72), 0, 0, 0,
+        FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+    {
+        HFONT font = IsHostHeading(GetDlgCtrlID(child)) ? gHostHeadingFont : gHostFont;
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    }
+    if (oldFont) DeleteObject(oldFont);
+    if (oldHeading) DeleteObject(oldHeading);
+}
+
+HWND AddHostControl(HWND parent, int id, const wchar_t* cls, const wchar_t* text, DWORD style)
+{
+    HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+        0, 0, 1, 1, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), gInstance, nullptr);
+    if (child) ApplyDarkControlTheme(child);
+    return child;
+}
+
+HWND AddHostLabel(HWND parent, int id, const wchar_t* text)
+{
+    return AddHostControl(parent, id, L"STATIC", text, SS_NOPREFIX);
+}
+
+HWND AddHostButton(HWND parent, int id, const wchar_t* text)
+{
+    return AddHostControl(parent, id, L"BUTTON", text, WS_TABSTOP | BS_OWNERDRAW);
+}
+
+void LayoutHost(HWND hwnd)
+{
+    if (!gHostReady) return;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int margin = HostDip(16), gap = HostDip(8);
+    const int left = margin;
+    const int right = std::max(left + 1, static_cast<int>(client.right) - margin);
+    const int width = right - left;
+    int y = HostDip(12);
+    auto place = [&](int id, int x, int top, int w, int h) {
+        MoveWindow(GetDlgItem(hwnd, id), x, top, std::max(1, w), std::max(1, h), TRUE);
+    };
+    auto full = [&](int id, int h, int after = 4) {
+        place(id, left, y, width, HostDip(h));
+        y += HostDip(h + after);
+    };
+    const int row = HostDip(32);
+    full(ID_CONNECTION_STATE, 24, 3);
+    const int copyWidth = HostDip(124);
+    place(ID_URL_EDIT, left, y, width - copyWidth - gap, row);
+    place(ID_COPY_ADDRESS, right - copyWidth, y, copyWidth, row);
+    y += row + HostDip(4);
+    full(ID_CONNECTION_HINT, 19, 12);
+    full(ID_TARGET_HEADING, 23, 3);
+    const int refreshWidth = HostDip(84), focusWidth = HostDip(102);
+    const int comboWidth = width - refreshWidth - focusWidth - 2 * gap;
+    place(ID_TARGET_COMBO, left, y + HostDip(2), comboWidth, HostDip(300));
+    SendMessageW(gTargetCombo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(width), 0);
+    place(ID_REFRESH_BUTTON, left + comboWidth + gap, y, refreshWidth, row);
+    place(ID_FOCUS_TARGET, right - focusWidth, y, focusWidth, row);
+    y += row + gap;
+    const int third = (width - 2 * gap) / 3;
+    auto three = [&](int a, int b, int d) {
+        place(a, left, y, third, row);
+        place(b, left + third + gap, y, third, row);
+        place(d, left + 2 * (third + gap), y, width - 2 * (third + gap), row);
+    };
+    three(ID_SELECT_ZONE_BUTTON, ID_SELECT_SCREEN_RECT_BUTTON, ID_CLEAR_ZONE_BUTTON);
+    y += row + HostDip(5);
+    full(ID_MAPPING_STATE, 21, 10);
+    full(ID_WHITEBOARD_HEADING, 23, 3);
+    three(ID_WHITEBOARD_TOGGLE, ID_WHITEBOARD_CLIP, ID_WHITEBOARD_CLEAR);
+    y += row + HostDip(10);
+    full(ID_CLIPBOARD_HEADING, 23, 3);
+    const int sendWidth = HostDip(170);
+    place(ID_SEND_CLIPBOARD_BUTTON, left, y, sendWidth, row);
+    place(ID_AUTO_CLIPBOARD_CHECK, left + sendWidth + gap, y, width - sendWidth - gap, row);
+    y += row + HostDip(4);
+    full(ID_CLIPBOARD_HINT, 19, 10);
+    full(ID_ACTIVITY_HEADING, 23, 3);
+    place(ID_ACTIVITY_EDIT, left, y, width, std::max(HostDip(42), static_cast<int>(client.bottom) - y - margin));
+}
+
+void SetHostText(HWND control, const std::wstring& text)
+{
+    if (!control) return;
+    std::wstring previous(static_cast<size_t>(GetWindowTextLengthW(control)) + 1, L'\0');
+    const int length = GetWindowTextW(control, previous.data(), static_cast<int>(previous.size()));
+    previous.resize(static_cast<size_t>(std::max(0, length)));
+    if (previous != text) SetWindowTextW(control, text.c_str());
+}
+
+void SetHostEnabled(HWND hwnd, int id, bool enabled)
+{
+    HWND control = GetDlgItem(hwnd, id);
+    if (control && (IsWindowEnabled(control) != FALSE) != enabled)
+        EnableWindow(control, enabled ? TRUE : FALSE);
+}
+
+void UpdateHostDashboard(HWND hwnd)
+{
+    if (!gHostReady) return;
+    const bool connected = gWebSocketClient.load() != INVALID_SOCKET;
+    const bool listening = gListenSocket.load() != INVALID_SOCKET && !gServerFailed.load();
+    SetHostText(GetDlgItem(hwnd, ID_CONNECTION_STATE),
+        connected ? L"Connected  |  Tablet input ready" :
+        gServerFailed.load() ? L"Server unavailable" :
+        listening ? L"Waiting for iPad" : L"Starting server...");
+    SetHostText(GetDlgItem(hwnd, ID_CONNECTION_HINT),
+        gServerFailed.load() ? L"See Activity for the error. Restart after resolving it." :
+        L"Open this address in Safari on the same trusted LAN.");
+    const HWND target = gTargetWindow.load();
+    const bool targetExists = target && IsWindow(target) && IsWindowVisible(target);
+    RECT mapping{};
+    const bool mappingValid = GetCurrentMappingRect(mapping);
+    const bool screen = gScreenRectActive.load(), zone = gZoneActive.load();
+    std::wstring mappingText;
+    if (!mappingValid)
+        mappingText = targetExists ? L"Mapping unavailable  |  Restore the target window" : L"No active mapping  |  Select a window or screen rectangle";
+    else
+    {
+        mappingText = screen ? L"Screen rectangle" : zone ? L"Window zone" : L"Full selected window";
+        mappingText += L"  |  " + std::to_wstring(mapping.right - mapping.left) +
+            L" x " + std::to_wstring(mapping.bottom - mapping.top) + L" px";
+    }
+    SetHostText(gZoneText, mappingText);
+    const LRESULT checked = gWhiteboardActive.load() ? BST_CHECKED : BST_UNCHECKED;
+    if (SendMessageW(gWhiteboardToggle, BM_GETCHECK, 0, 0) != checked)
+        SendMessageW(gWhiteboardToggle, BM_SETCHECK, checked, 0);
+    bool hasInk = false;
+    {
+        std::lock_guard lock(gWhiteboardMutex);
+        hasInk = !gWhiteboardSegments.empty();
+    }
+    const bool imageAvailable = IsClipboardFormatAvailable(CF_BITMAP) ||
+        IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB);
+    SetHostEnabled(hwnd, ID_FOCUS_TARGET, targetExists);
+    SetHostEnabled(hwnd, ID_SELECT_ZONE_BUTTON, targetExists);
+    SetHostEnabled(hwnd, ID_CLEAR_ZONE_BUTTON, screen || zone);
+    SetHostEnabled(hwnd, ID_WHITEBOARD_CLIP, mappingValid && hasInk);
+    SetHostEnabled(hwnd, ID_WHITEBOARD_CLEAR, hasInk);
+    SetHostEnabled(hwnd, ID_SEND_CLIPBOARD_BUTTON, connected && imageAvailable);
+    SetHostEnabled(hwnd, ID_COPY_ADDRESS, listening);
+    SetHostText(GetDlgItem(hwnd, ID_CLIPBOARD_HINT),
+        !connected ? L"Connect the iPad to send images for markup." :
+        imageAvailable ? L"Image ready to send. Returned markup is copied to this PC." :
+        L"Copy an image or take a screenshot to send it to the iPad.");
+}
+
+void CopyHostAddress(HWND hwnd)
+{
+    const int length = GetWindowTextLengthW(gUrlText);
+    if (length <= 0) return;
+    std::wstring address(static_cast<size_t>(length) + 1, L'\0');
+    GetWindowTextW(gUrlText, address.data(), length + 1);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, address.size() * sizeof(wchar_t));
+    if (!data) { AppendHostActivity(L"Could not allocate clipboard address."); return; }
+    void* memory = GlobalLock(data);
+    if (!memory) { GlobalFree(data); AppendHostActivity(L"Could not prepare address."); return; }
+    std::memcpy(memory, address.data(), address.size() * sizeof(wchar_t));
+    GlobalUnlock(data);
+    if (!OpenClipboard(hwnd)) { GlobalFree(data); AppendHostActivity(L"Clipboard busy; try Copy address again."); return; }
+    const bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+    CloseClipboard();
+    if (!copied) GlobalFree(data);
+    AppendHostActivity(copied ? L"iPad address copied to clipboard." : L"Could not copy address.");
+}
+
+void DrawHostButton(const DRAWITEMSTRUCT& item)
+{
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const bool primary = item.CtlID == ID_SEND_CLIPBOARD_BUTTON || item.CtlID == ID_COPY_ADDRESS;
+    const COLORREF background = disabled ? RGB(27, 30, 37) :
+        pressed ? RGB(48, 59, 74) : primary ? RGB(34, 54, 81) : kDarkControl;
+    HBRUSH brush = CreateSolidBrush(background);
+    HPEN pen = CreatePen(PS_SOLID, 1, focused ? RGB(130, 181, 255) :
+        primary && !disabled ? RGB(81, 119, 171) : RGB(57, 65, 77));
+    HGDIOBJ oldBrush = SelectObject(item.hDC, brush);
+    HGDIOBJ oldPen = SelectObject(item.hDC, pen);
+    RECT bounds = item.rcItem;
+    FillRect(item.hDC, &bounds, gDarkBackgroundBrush);
+    RoundRect(item.hDC, bounds.left, bounds.top, bounds.right, bounds.bottom, HostDip(7), HostDip(7));
+    SelectObject(item.hDC, oldPen);
+    SelectObject(item.hDC, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+    wchar_t label[128]{};
+    GetWindowTextW(item.hwndItem, label, static_cast<int>(std::size(label)));
+    HGDIOBJ previousFont = nullptr;
+    if (gHostFont) previousFont = SelectObject(item.hDC, gHostFont);
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, disabled ? kMutedText :
+        item.CtlID == ID_WHITEBOARD_CLEAR ? RGB(255, 193, 193) : kDarkText);
+    RECT text = bounds;
+    InflateRect(&text, -HostDip(5), 0);
+    DrawTextW(item.hDC, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (previousFont) SelectObject(item.hDC, previousFont);
+    if (focused && !(item.itemState & ODS_NOFOCUSRECT))
+    {
+        InflateRect(&bounds, -HostDip(3), -HostDip(3));
+        DrawFocusRect(item.hDC, &bounds);
+    }
+}
+
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message)
     {
     case WM_CREATE:
     {
-        HWND label = CreateWindowExW(
-            0, L"STATIC", L"Target window",
-            WS_CHILD | WS_VISIBLE,
-            20, 20, 200, 20,
-            hwnd, nullptr, nullptr, nullptr);
-
-        gTargetCombo = CreateWindowExW(
-            0, L"COMBOBOX", L"",
-            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            20, 44, 540, 300,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TARGET_COMBO)), nullptr, nullptr);
-
-        HWND refresh = CreateWindowExW(
-            0, L"BUTTON", L"Refresh",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            570, 44, 100, 28,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_REFRESH_BUTTON)), nullptr, nullptr);
-
-        HWND selectZone = CreateWindowExW(
-            0, L"BUTTON", L"Select Zone",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            20, 82, 110, 28,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_SELECT_ZONE_BUTTON)), nullptr, nullptr);
-
-        HWND selectScreenRect = CreateWindowExW(
-            0, L"BUTTON", L"Screen Rect",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            140, 82, 110, 28,
-            hwnd,
-            reinterpret_cast<HMENU>(
-                static_cast<INT_PTR>(ID_SELECT_SCREEN_RECT_BUTTON)),
-            nullptr,
-            nullptr);
-
-        HWND clearZone = CreateWindowExW(
-            0, L"BUTTON", L"Clear",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            260, 82, 80, 28,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_CLEAR_ZONE_BUTTON)), nullptr, nullptr);
-
-        gZoneText = CreateWindowExW(
-            0, L"STATIC", L"Mapping: full selected window",
-            WS_CHILD | WS_VISIBLE,
-            355, 87, 315, 20,
-            hwnd, nullptr, nullptr, nullptr);
-
-        gWhiteboardToggle = CreateWindowExW(
-            0, L"BUTTON", L"Whiteboard",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            20, 120, 105, 28,
-            hwnd,
-            reinterpret_cast<HMENU>(
-                static_cast<INT_PTR>(ID_WHITEBOARD_TOGGLE)),
-            nullptr,
-            nullptr);
-
-        HWND whiteboardClip = CreateWindowExW(
-            0, L"BUTTON", L"Clip Ink",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            135, 120, 90, 28,
-            hwnd,
-            reinterpret_cast<HMENU>(
-                static_cast<INT_PTR>(ID_WHITEBOARD_CLIP)),
-            nullptr,
-            nullptr);
-
-        HWND whiteboardClear = CreateWindowExW(
-            0, L"BUTTON", L"Clear Ink",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            235, 120, 90, 28,
-            hwnd,
-            reinterpret_cast<HMENU>(
-                static_cast<INT_PTR>(ID_WHITEBOARD_CLEAR)),
-            nullptr,
-            nullptr);
-
-        HWND sendClipboard = CreateWindowExW(
-            0, L"BUTTON", L"Send Clipboard",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            335, 120, 125, 28,
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_SEND_CLIPBOARD_BUTTON)),
-            nullptr,
-            nullptr);
-
-        gAutoClipboardCheck = CreateWindowExW(
-            0, L"BUTTON", L"Auto-send clipboard images",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            475, 122, 195, 24,
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AUTO_CLIPBOARD_CHECK)),
-            nullptr,
-            nullptr);
+        gHostDpi = GetDpiForWindow(hwnd);
+        if (!gHostDpi) gHostDpi = 96;
+        AddHostLabel(hwnd, ID_CONNECTION_STATE, L"Starting server...");
+        gUrlText = AddHostControl(hwnd, ID_URL_EDIT, L"EDIT", L"Starting...",
+            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL | WS_BORDER);
+        AddHostButton(hwnd, ID_COPY_ADDRESS, L"Copy address");
+        AddHostLabel(hwnd, ID_CONNECTION_HINT, L"Open this address in Safari on the same trusted LAN.");
+        AddHostLabel(hwnd, ID_TARGET_HEADING, L"Input target");
+        gTargetCombo = AddHostControl(hwnd, ID_TARGET_COMBO, L"COMBOBOX", L"",
+            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL);
+        AddHostButton(hwnd, ID_REFRESH_BUTTON, L"Refresh");
+        AddHostButton(hwnd, ID_FOCUS_TARGET, L"Focus target");
+        AddHostButton(hwnd, ID_SELECT_ZONE_BUTTON, L"Select window zone");
+        AddHostButton(hwnd, ID_SELECT_SCREEN_RECT_BUTTON, L"Select screen rect");
+        AddHostButton(hwnd, ID_CLEAR_ZONE_BUTTON, L"Reset mapping");
+        gZoneText = AddHostLabel(hwnd, ID_MAPPING_STATE, L"No active mapping");
+        AddHostLabel(hwnd, ID_WHITEBOARD_HEADING, L"Whiteboard");
+        gWhiteboardToggle = AddHostControl(hwnd, ID_WHITEBOARD_TOGGLE, L"BUTTON",
+            L"Enable overlay", WS_TABSTOP | BS_AUTOCHECKBOX);
+        AddHostButton(hwnd, ID_WHITEBOARD_CLIP, L"Clip to clipboard");
+        AddHostButton(hwnd, ID_WHITEBOARD_CLEAR, L"Clear ink");
+        AddHostLabel(hwnd, ID_CLIPBOARD_HEADING, L"Image markup");
+        AddHostButton(hwnd, ID_SEND_CLIPBOARD_BUTTON, L"Send image to iPad");
+        gAutoClipboardCheck = AddHostControl(hwnd, ID_AUTO_CLIPBOARD_CHECK, L"BUTTON",
+            L"Auto-send copied images", WS_TABSTOP | BS_AUTOCHECKBOX);
         SendMessageW(gAutoClipboardCheck, BM_SETCHECK, BST_CHECKED, 0);
-
-        HWND urlLabel = CreateWindowExW(
-            0, L"STATIC", L"Open this on the iPad (same LAN):",
-            WS_CHILD | WS_VISIBLE,
-            20, 164, 260, 20,
-            hwnd, nullptr, nullptr, nullptr);
-
-        gUrlText = CreateWindowExW(
-            0, L"STATIC", L"Starting server...",
-            WS_CHILD | WS_VISIBLE,
-            20, 188, 650, 38,
-            hwnd, nullptr, nullptr, nullptr);
-
-        gStatusText = CreateWindowExW(
-            0, L"STATIC", L"Starting...",
-            WS_CHILD | WS_VISIBLE,
-            20, 236, 650, 44,
-            hwnd, nullptr, nullptr, nullptr);
-
-        ApplyDefaultFont(label);
-        ApplyDefaultFont(gTargetCombo);
-        ApplyDefaultFont(refresh);
-        ApplyDefaultFont(selectZone);
-        ApplyDefaultFont(selectScreenRect);
-        ApplyDefaultFont(clearZone);
-        ApplyDefaultFont(gZoneText);
-        ApplyDefaultFont(gWhiteboardToggle);
-        ApplyDefaultFont(whiteboardClip);
-        ApplyDefaultFont(whiteboardClear);
-        ApplyDefaultFont(sendClipboard);
-        ApplyDefaultFont(gAutoClipboardCheck);
-        ApplyDefaultFont(urlLabel);
-        ApplyDefaultFont(gUrlText);
-        ApplyDefaultFont(gStatusText);
-
+        AddHostLabel(hwnd, ID_CLIPBOARD_HINT, L"Connect the iPad to send images for markup.");
+        AddHostLabel(hwnd, ID_ACTIVITY_HEADING, L"Activity");
+        gStatusText = AddHostControl(hwnd, ID_ACTIVITY_EDIT, L"EDIT", L"",
+            WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER);
+        if (!gUrlText || !gTargetCombo || !gZoneText || !gWhiteboardToggle || !gAutoClipboardCheck || !gStatusText)
+            return -1;
+        RebuildHostFonts(hwnd);
         ApplyDarkWindowTheme(hwnd);
-        ApplyDarkControlTheme(gTargetCombo);
-        ApplyDarkControlTheme(refresh);
-        ApplyDarkControlTheme(selectZone);
-        ApplyDarkControlTheme(selectScreenRect);
-        ApplyDarkControlTheme(clearZone);
-        ApplyDarkControlTheme(gWhiteboardToggle);
-        ApplyDarkControlTheme(whiteboardClip);
-        ApplyDarkControlTheme(whiteboardClear);
-        ApplyDarkControlTheme(sendClipboard);
-        ApplyDarkControlTheme(gAutoClipboardCheck);
-
+        gHostReady = true;
+        LayoutHost(hwnd);
+        UpdateHostDashboard(hwnd);
         AddClipboardFormatListener(hwnd);
         SetTimer(hwnd, ID_ZONE_TRACK_TIMER, 100, nullptr);
         SetTimer(hwnd, ID_WHITEBOARD_TIMER, 16, nullptr);
         return 0;
     }
 
+    case WM_DRAWITEM:
+        if (lParam && reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlType == ODT_BUTTON)
+        {
+            DrawHostButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        }
+        break;
+
+    case WM_GETMINMAXINFO:
+    {
+        auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (!dpi) dpi = gHostDpi;
+        RECT minimum{0, 0, MulDiv(kHostMinWidth, static_cast<int>(dpi), 96),
+            MulDiv(kHostMinHeight, static_cast<int>(dpi), 96)};
+        AdjustWindowRectExForDpi(&minimum, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+        limits->ptMinTrackSize.x = minimum.right - minimum.left;
+        limits->ptMinTrackSize.y = minimum.bottom - minimum.top;
+        return 0;
+    }
+    case WM_DPICHANGED:
+    {
+        gHostDpi = HIWORD(wParam);
+        RebuildHostFonts(hwnd);
+        const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+            suggested->right - suggested->left, suggested->bottom - suggested->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutHost(hwnd);
+        return 0;
+    }
+
     case WM_COMMAND:
+        if (LOWORD(wParam) == ID_COPY_ADDRESS && HIWORD(wParam) == BN_CLICKED)
+        {
+            CopyHostAddress(hwnd);
+            return 0;
+        }
+        if (LOWORD(wParam) == ID_FOCUS_TARGET && HIWORD(wParam) == BN_CLICKED)
+        {
+            const int index = static_cast<int>(SendMessageW(gTargetCombo, CB_GETCURSEL, 0, 0));
+            SelectComboIndex(index, true);
+            return 0;
+        }
         if (LOWORD(wParam) == ID_REFRESH_BUTTON && HIWORD(wParam) == BN_CLICKED)
         {
             RefreshWindows();
+            UpdateHostDashboard(hwnd);
             return 0;
         }
         if (LOWORD(wParam) == ID_TARGET_COMBO && HIWORD(wParam) == CBN_SELCHANGE)
         {
             const int index = static_cast<int>(SendMessageW(gTargetCombo, CB_GETCURSEL, 0, 0));
-            SelectComboIndex(index, true);
+            SelectComboIndex(index, false);
+            UpdateHostDashboard(hwnd);
             return 0;
         }
         if (LOWORD(wParam) == ID_SELECT_ZONE_BUTTON && HIWORD(wParam) == BN_CLICKED)
@@ -3546,7 +3764,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (LOWORD(wParam) == ID_CLEAR_ZONE_BUTTON && HIWORD(wParam) == BN_CLICKED)
         {
             ClearZone();
-            PostStatus(L"Mapping cleared. Input uses the full selected window.");
+            UpdateHostDashboard(hwnd);
+            PostStatus(L"Mapping reset to the selected window.");
             return 0;
         }
         if (LOWORD(wParam) == ID_WHITEBOARD_TOGGLE &&
@@ -3559,6 +3778,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     0,
                     0);
             SetWhiteboardActive(checked == BST_CHECKED);
+            UpdateHostDashboard(hwnd);
             return 0;
         }
         if (LOWORD(wParam) == ID_WHITEBOARD_CLIP &&
@@ -3571,6 +3791,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             HIWORD(wParam) == BN_CLICKED)
         {
             ClearWhiteboardInk();
+            UpdateHostDashboard(hwnd);
             return 0;
         }
         if (LOWORD(wParam) == ID_SEND_CLIPBOARD_BUTTON && HIWORD(wParam) == BN_CLICKED)
@@ -3593,7 +3814,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_CTLCOLORSTATIC:
     {
         HDC dc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(dc, kDarkText);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
+        if (id == ID_URL_EDIT || id == ID_ACTIVITY_EDIT)
+        {
+            SetTextColor(dc, kDarkText);
+            SetBkColor(dc, kDarkControl);
+            return reinterpret_cast<LRESULT>(gDarkControlBrush);
+        }
+        COLORREF color = kDarkText;
+        if (id == ID_CONNECTION_STATE)
+            color = gWebSocketClient.load() != INVALID_SOCKET ? kConnectedText : kWarningText;
+        else if (id == ID_CONNECTION_HINT || id == ID_CLIPBOARD_HINT || id == ID_MAPPING_STATE)
+            color = kMutedText;
+        SetTextColor(dc, color);
         SetBkColor(dc, kDarkBackground);
         SetBkMode(dc, TRANSPARENT);
         return reinterpret_cast<LRESULT>(gDarkBackgroundBrush);
@@ -3610,6 +3843,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_CLIPBOARDUPDATE:
+        UpdateHostDashboard(hwnd);
         if (gIgnoreNextClipboardUpdate.exchange(false, std::memory_order_relaxed))
         {
             return 0;
@@ -3642,6 +3876,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const int oldW = gMappingWidth.exchange(w);
             const int oldH = gMappingHeight.exchange(h);
             if (oldW != w || oldH != h) SendWhiteboardStateToBrowser();
+            UpdateHostDashboard(hwnd);
             return 0;
         }
         if (wParam == ID_WHITEBOARD_TIMER)
@@ -3653,8 +3888,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_APP_WHITEBOARD:
-        SendMessageW(gWhiteboardToggle, BM_SETCHECK, gWhiteboardActive.load() ? BST_CHECKED : BST_UNCHECKED, 0);
         UpdateWhiteboardOverlay();
+        UpdateHostDashboard(hwnd);
         return 0;
     case WM_APP_CLIP_WHITEBOARD:
         ClipWhiteboardToClipboard();
@@ -3666,29 +3901,23 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_SIZE:
-    {
-        const int width = LOWORD(lParam);
-        MoveWindow(gTargetCombo, 20, 44, std::max(180, width - 150), 300, TRUE);
-        HWND refresh = GetDlgItem(hwnd, ID_REFRESH_BUTTON);
-        MoveWindow(refresh, std::max(20, width - 120), 44, 100, 28, TRUE);
-        MoveWindow(gZoneText, 355, 87, std::max(100, width - 375), 20, TRUE);
-        MoveWindow(gUrlText, 20, 188, std::max(100, width - 40), 38, TRUE);
-        MoveWindow(gStatusText, 20, 236, std::max(100, width - 40), 44, TRUE);
+        if (wParam != SIZE_MINIMIZED) LayoutHost(hwnd);
         return 0;
-    }
 
     case WM_APP_STATUS:
     {
         auto* text = reinterpret_cast<std::wstring*>(lParam);
         if (text)
         {
-            SetWindowTextW(gStatusText, text->c_str());
+            AppendHostActivity(*text);
+            UpdateHostDashboard(hwnd);
             delete text;
         }
         return 0;
     }
 
     case WM_DESTROY:
+        gHostReady = false;
         RemoveClipboardFormatListener(hwnd);
         KillTimer(hwnd, ID_ZONE_TRACK_TIMER);
         KillTimer(hwnd, ID_WHITEBOARD_TIMER);
@@ -3772,6 +4001,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
+    const UINT initialDpi = GetDpiForSystem();
+    RECT hostRect{0, 0, MulDiv(650, static_cast<int>(initialDpi), 96),
+        MulDiv(540, static_cast<int>(initialDpi), 96)};
+    AdjustWindowRectExForDpi(&hostRect, WS_OVERLAPPEDWINDOW, FALSE, 0, initialDpi);
     gMainWindow = CreateWindowExW(
         0,
         kClassName,
@@ -3779,8 +4012,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        720,
-        360,
+        hostRect.right - hostRect.left,
+        hostRect.bottom - hostRect.top,
         nullptr,
         nullptr,
         instance,
@@ -3816,9 +4049,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
     if (!gPenDevice)
     {
-        SetWindowTextW(
-            gStatusText,
-            L"Warning: Windows synthetic pen device creation failed. Finger mouse can still work.");
+        AppendHostActivity(L"Warning: Windows synthetic pen device creation failed. Finger mouse can still work.");
     }
 
     RECT initialMapping{};
@@ -3833,6 +4064,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
     {
+        if (gHostReady && (message.hwnd == gMainWindow || IsChild(gMainWindow, message.hwnd)) &&
+            IsDialogMessageW(gMainWindow, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -3857,6 +4090,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         CoUninitialize();
     }
 
+    if (gHostFont) DeleteObject(gHostFont);
+    if (gHostHeadingFont) DeleteObject(gHostHeadingFont);
     if (gDarkControlBrush)
     {
         DeleteObject(gDarkControlBrush);
