@@ -6,12 +6,10 @@
 #include <uxtheme.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
-#include <wincodec.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -20,18 +18,17 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "web_ui.h"
+#include "input_protocol.h"
+#include "clipboard_codec.h"
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -721,29 +718,6 @@ void SendWhiteboardStateToBrowser()
     gOutboundReady.notify_one();
 }
 
-// Each operation owns its COM apartment reference and WIC factory. No COM
-// interface is shared across the UI, network and outbound worker threads.
-struct WicScope
-{
-    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IWICImagingFactory* factory = nullptr;
-    WicScope()
-    {
-        if (SUCCEEDED(com) || com == RPC_E_CHANGED_MODE)
-        {
-            CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-        }
-    }
-    ~WicScope()
-    {
-        if (factory) factory->Release();
-        if (SUCCEEDED(com)) CoUninitialize();
-    }
-    WicScope(const WicScope&) = delete;
-    WicScope& operator=(const WicScope&) = delete;
-};
-
 HBITMAP CopyClipboardBitmap()
 {
     if (!OpenClipboard(gMainWindow))
@@ -768,253 +742,6 @@ HBITMAP CopyClipboardBitmap()
 
     CloseClipboard();
     return result;
-}
-
-bool EncodeBitmapToPng(HBITMAP bitmap, std::vector<uint8_t>& png)
-{
-    png.clear();
-    WicScope wic;
-    if (!bitmap || !wic.factory)
-    {
-        return false;
-    }
-
-    IWICBitmap* source = nullptr;
-    IWICBitmapEncoder* encoder = nullptr;
-    IWICBitmapFrameEncode* frame = nullptr;
-    IPropertyBag2* properties = nullptr;
-    IStream* stream = nullptr;
-
-    HRESULT hr = wic.factory->CreateBitmapFromHBITMAP(
-        bitmap,
-        nullptr,
-        WICBitmapIgnoreAlpha,
-        &source);
-
-    if (SUCCEEDED(hr))
-    {
-        hr = CreateStreamOnHGlobal(nullptr, TRUE, &stream);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = wic.factory->CreateEncoder(
-            GUID_ContainerFormatPng,
-            nullptr,
-            &encoder);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = encoder->CreateNewFrame(&frame, &properties);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = frame->Initialize(properties);
-    }
-
-    UINT width = 0;
-    UINT height = 0;
-    if (SUCCEEDED(hr))
-    {
-        hr = source->GetSize(&width, &height);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = frame->SetSize(width, height);
-    }
-    if (SUCCEEDED(hr))
-    {
-        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-        hr = frame->SetPixelFormat(&format);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = frame->WriteSource(source, nullptr);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = frame->Commit();
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = encoder->Commit();
-    }
-
-    if (SUCCEEDED(hr))
-    {
-        STATSTG stat{};
-        hr = stream->Stat(&stat, STATFLAG_NONAME);
-        if (SUCCEEDED(hr) && stat.cbSize.QuadPart > 0 &&
-            stat.cbSize.QuadPart <= static_cast<ULONGLONG>(32 * 1024 * 1024))
-        {
-            png.resize(static_cast<size_t>(stat.cbSize.QuadPart));
-            LARGE_INTEGER zero{};
-            stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-            ULONG read = 0;
-            hr = stream->Read(
-                png.data(),
-                static_cast<ULONG>(png.size()),
-                &read);
-            if (FAILED(hr) || read != png.size())
-            {
-                png.clear();
-                hr = E_FAIL;
-            }
-        }
-        else
-        {
-            hr = E_FAIL;
-        }
-    }
-
-    if (properties) properties->Release();
-    if (frame) frame->Release();
-    if (encoder) encoder->Release();
-    if (stream) stream->Release();
-    if (source) source->Release();
-
-    return SUCCEEDED(hr) && !png.empty();
-}
-
-bool CaptureClipboardPng(std::vector<uint8_t>& png)
-{
-    HBITMAP bitmap = CopyClipboardBitmap();
-    if (!bitmap)
-    {
-        return false;
-    }
-
-    const bool encoded = EncodeBitmapToPng(bitmap, png);
-    DeleteObject(bitmap);
-    return encoded;
-}
-
-bool DecodePngToDibV5(const uint8_t* png, size_t pngSize, HGLOBAL& dibOut)
-{
-    dibOut = nullptr;
-    WicScope wic;
-    constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
-    if (!png || pngSize < sizeof(signature) || pngSize > 32u * 1024u * 1024u ||
-        std::memcmp(png, signature, sizeof(signature)) != 0 || !wic.factory)
-    {
-        return false;
-    }
-
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICFormatConverter* converter = nullptr;
-
-    HRESULT hr = wic.factory->CreateStream(&stream);
-    if (SUCCEEDED(hr))
-    {
-        hr = stream->InitializeFromMemory(
-            const_cast<BYTE*>(reinterpret_cast<const BYTE*>(png)),
-            static_cast<DWORD>(pngSize));
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = wic.factory->CreateDecoderFromStream(
-            stream,
-            nullptr,
-            WICDecodeMetadataCacheOnLoad,
-            &decoder);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = decoder->GetFrame(0, &frame);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = wic.factory->CreateFormatConverter(&converter);
-    }
-    if (SUCCEEDED(hr))
-    {
-        hr = converter->Initialize(
-            frame,
-            GUID_WICPixelFormat32bppBGRA,
-            WICBitmapDitherTypeNone,
-            nullptr,
-            0.0,
-            WICBitmapPaletteTypeCustom);
-    }
-
-    UINT width = 0;
-    UINT height = 0;
-    if (SUCCEEDED(hr))
-    {
-        hr = converter->GetSize(&width, &height);
-    }
-
-    if (SUCCEEDED(hr) && (width == 0 || height == 0 || width > 16384 || height > 16384 ||
-        static_cast<uint64_t>(width) * height > 64ull * 1024 * 1024)) hr = E_INVALIDARG;
-    const size_t stride = SUCCEEDED(hr) ? static_cast<size_t>(width) * 4 : 0;
-    const size_t pixelBytes = stride * static_cast<size_t>(height);
-    const size_t totalBytes = sizeof(BITMAPV5HEADER) + pixelBytes;
-
-    if (SUCCEEDED(hr) &&
-        width > 0 &&
-        height > 0 &&
-        stride <= MAXDWORD &&
-        pixelBytes <= MAXDWORD &&
-        totalBytes <= static_cast<size_t>(MAXDWORD))
-    {
-        dibOut = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
-        if (!dibOut)
-        {
-            hr = E_OUTOFMEMORY;
-        }
-    }
-
-    if (SUCCEEDED(hr))
-    {
-        auto* memory = static_cast<uint8_t*>(GlobalLock(dibOut));
-        if (!memory)
-        {
-            hr = E_FAIL;
-        }
-        else
-        {
-            auto* header = reinterpret_cast<BITMAPV5HEADER*>(memory);
-            ZeroMemory(header, sizeof(*header));
-            header->bV5Size = sizeof(BITMAPV5HEADER);
-            header->bV5Width = static_cast<LONG>(width);
-            header->bV5Height = -static_cast<LONG>(height);
-            header->bV5Planes = 1;
-            header->bV5BitCount = 32;
-            header->bV5Compression = BI_BITFIELDS;
-            header->bV5SizeImage = static_cast<DWORD>(pixelBytes);
-            header->bV5RedMask = 0x00FF0000;
-            header->bV5GreenMask = 0x0000FF00;
-            header->bV5BlueMask = 0x000000FF;
-            header->bV5AlphaMask = 0xFF000000;
-            header->bV5CSType = LCS_sRGB;
-
-            BYTE* pixels = memory + sizeof(BITMAPV5HEADER);
-            hr = converter->CopyPixels(
-                nullptr,
-                static_cast<UINT>(stride),
-                static_cast<UINT>(pixelBytes),
-                pixels);
-            GlobalUnlock(dibOut);
-        }
-    }
-
-    if (converter) converter->Release();
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (stream) stream->Release();
-
-    if (FAILED(hr) && dibOut)
-    {
-        GlobalFree(dibOut);
-        dibOut = nullptr;
-    }
-
-    return SUCCEEDED(hr) && dibOut != nullptr;
 }
 
 HGLOBAL CopyBytesToGlobal(const uint8_t* bytes, size_t size)
@@ -1192,7 +919,7 @@ bool PointBelongsToTarget(POINT point, HWND target)
 
 bool CaptureTargetGeometry(HWND target, TargetGeometry& geometry)
 {
-    if (!target || !IsWindow(target) || !IsWindowVisible(target))
+    if (!target || !IsWindow(target) || !IsWindowVisible(target) || IsIconic(target))
     {
         geometry.valid = false;
         return false;
@@ -1384,18 +1111,6 @@ bool MapToTarget(double normalizedX, double normalizedY, POINT& outPoint, HWND& 
     return MapWithGeometry(geometry, normalizedX, normalizedY, outPoint, outTarget);
 }
 
-struct InputEvent
-{
-    char device = '\0';
-    char phase = '\0';
-    double x = 0.0;
-    double y = 0.0;
-    double pressure = 0.0;
-    int tiltX = 0;
-    int tiltY = 0;
-    int pointerId = 0;
-};
-
 bool MapPenToTarget(
     const InputEvent& event,
     POINT& outPoint,
@@ -1434,76 +1149,6 @@ bool MapPenToTarget(
         event.y,
         outPoint,
         outTarget);
-}
-
-bool ParseDouble(std::string_view text, double& value)
-{
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    return result.ec == std::errc{} &&
-           result.ptr == end &&
-           std::isfinite(value);
-}
-
-bool ParseInt(std::string_view text, int& value)
-{
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-}
-
-bool ParseInputEvent(const std::string& message, InputEvent& event)
-{
-    std::array<std::string_view, 8> parts;
-    const std::string_view view(message);
-    size_t partIndex = 0;
-    size_t start = 0;
-
-    while (partIndex < parts.size())
-    {
-        const size_t comma = view.find(',', start);
-        if (comma == std::string_view::npos)
-        {
-            parts[partIndex++] = view.substr(start);
-            break;
-        }
-
-        parts[partIndex++] = view.substr(start, comma - start);
-        start = comma + 1;
-    }
-
-    if (partIndex != parts.size() ||
-        parts[7].data() + parts[7].size() != view.data() + view.size() ||
-        parts[0].size() != 1 ||
-        parts[1].size() != 1)
-    {
-        return false;
-    }
-
-    event.device = parts[0][0];
-    event.phase = parts[1][0];
-    if (event.device != 'p' && event.device != 't' && event.device != 'g') return false;
-    if (event.phase != 'd' && event.phase != 'm' && event.phase != 'u' && event.phase != 'c' &&
-        !(event.device == 'p' && (event.phase == 'h' || event.phase == 'l'))) return false;
-
-    if (!ParseDouble(parts[2], event.x) ||
-        !ParseDouble(parts[3], event.y) ||
-        !ParseDouble(parts[4], event.pressure) ||
-        !ParseInt(parts[5], event.tiltX) ||
-        !ParseInt(parts[6], event.tiltY) ||
-        !ParseInt(parts[7], event.pointerId))
-    {
-        return false;
-    }
-
-    event.x = std::clamp(event.x, 0.0, 1.0);
-    event.y = std::clamp(event.y, 0.0, 1.0);
-    event.pressure = std::clamp(event.pressure, 0.0, 1.0);
-    event.tiltX = std::clamp(event.tiltX, -90, 90);
-    event.tiltY = std::clamp(event.tiltY, -90, 90);
-    return true;
 }
 
 void RefreshVirtualDesktopGeometry()
@@ -1945,12 +1590,17 @@ bool ProcessCommandMessage(std::string_view message)
     return false;
 }
 
-void SendMouseButton(DWORD flags)
+bool SendMouseButton(DWORD flags)
 {
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = flags;
-    SendInput(1, &input, sizeof(input));
+    if (SendInput(1, &input, sizeof(input)) != 1)
+    {
+        PostStatus(L"Mouse injection failed (check target elevation).");
+        return false;
+    }
+    return true;
 }
 
 void InjectTouchMouse(const InputEvent& event, POINT point, HWND target)
@@ -1973,10 +1623,9 @@ void InjectTouchMouse(const InputEvent& event, POINT point, HWND target)
             }
         }
 
+        if (!SetCursorPos(point.x, point.y) || !SendMouseButton(MOUSEEVENTF_LEFTDOWN)) return;
         gTouchDown = true;
         gActiveTouchPointer = event.pointerId;
-        SetCursorPos(point.x, point.y);
-        SendMouseButton(MOUSEEVENTF_LEFTDOWN);
     }
     else if (event.phase == 'm')
     {
@@ -2305,13 +1954,12 @@ void ProcessInputMessage(const std::string& message)
 
     POINT point{};
     HWND target = nullptr;
-    const bool ending = event.phase == 'u' || event.phase == 'c' || event.phase == 'l';
 
     if (event.device == 'p')
     {
         if (!MapPenToTarget(event, point, target))
         {
-            if (ending) ReleaseActiveInputState();
+            ReleaseActiveInputState();
             return;
         }
         InjectPen(event, point, target);
@@ -2320,7 +1968,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapToTarget(event.x, event.y, point, target))
         {
-            if (ending) ReleaseActiveInputState();
+            ReleaseActiveInputState();
             return;
         }
         InjectTouchMouse(event, point, target);
@@ -2329,7 +1977,7 @@ void ProcessInputMessage(const std::string& message)
     {
         if (!MapToTarget(event.x, event.y, point, target))
         {
-            if (ending) ReleaseActiveInputState();
+            ReleaseActiveInputState();
             return;
         }
         InjectGestureTouch(event, point, target);
@@ -2392,6 +2040,7 @@ void WebSocketLoop(SOCKET socket)
 
     std::string message;
     uint8_t messageOpcode = 0;
+    int64_t lastDispatchUs = 0;
     constexpr size_t kTextLimit = 4096;
     constexpr size_t kImageLimit = 32u * 1024u * 1024u;
     while (gRunning.load() && gWebSocketClient.load() == socket)
@@ -2456,9 +2105,15 @@ void WebSocketLoop(SOCKET socket)
                 if (message.starts_with("ping,"))
                 {
                     std::lock_guard sendLock(gWebSocketSendMutex);
-                    if (!SendWebSocketFrame(socket, 1, "pong," + message.substr(5))) break;
+                    if (!SendWebSocketFrame(socket, 1, "pong," + message.substr(5) + "," + std::to_string(lastDispatchUs))) break;
                 }
-                else ProcessInputMessage(message);
+                else
+                {
+                    const auto started = std::chrono::steady_clock::now();
+                    ProcessInputMessage(message);
+                    lastDispatchUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - started).count();
+                }
             }
             else
             {
@@ -3543,6 +3198,7 @@ LRESULT CALLBACK ZoneSelectProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
 void BeginZoneSelection()
 {
+    ReleaseActiveInputState();
     gSelectingScreenRect = false;
     const HWND target = gTargetWindow.load();
     if (!target || !IsWindow(target) || !IsWindowVisible(target))
@@ -3605,6 +3261,7 @@ void BeginZoneSelection()
 
 void BeginScreenRectSelection()
 {
+    ReleaseActiveInputState();
     RefreshVirtualDesktopGeometry();
 
     const int virtualX =
@@ -3948,6 +3605,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             UpdateWhiteboardOverlay();
             RECT mapping{};
             const bool valid = GetCurrentMappingRect(mapping);
+            if (!valid && !gWhiteboardActive.load())
+            {
+                std::lock_guard lock(gInputMutex);
+                if (gPenDown || gPenInRange || gTouchDown ||
+                    std::any_of(gGestureTouches.begin(), gGestureTouches.end(), [](const auto& t) { return t.active; }))
+                    ReleaseActiveInputState();
+            }
             const int w = valid ? mapping.right - mapping.left : 0;
             const int h = valid ? mapping.bottom - mapping.top : 0;
             const int oldW = gMappingWidth.exchange(w);
@@ -3972,6 +3636,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_DISPLAYCHANGE:
+        ReleaseActiveInputState();
         RefreshVirtualDesktopGeometry();
         return 0;
 

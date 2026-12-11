@@ -1,0 +1,6 @@
+#pragma once
+#include <string_view>
+inline constexpr unsigned char kWebUiBytes[] = {
+@WEB_BYTES@
+};
+inline const std::string_view kWebUi(reinterpret_cast<const char*>(kWebUiBytes), sizeof(kWebUiBytes));
