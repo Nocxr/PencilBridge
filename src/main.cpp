@@ -6,6 +6,7 @@
 #include <uxtheme.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,8 @@
 #include <cctype>
 #include <climits>
 #include <cstdint>
+#include <cstddef>
+#include <iterator>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -2323,7 +2326,29 @@ void ServerMain()
         try
         {
             workers.push_back({std::thread([client, done] {
-                HandleClient(client);
+                try
+                {
+                    HandleClient(client);
+                }
+                catch (...)
+                {
+                    {
+                        std::lock_guard sessionLock(gSessionMutex);
+                        if (gWebSocketClient.load() == client)
+                        {
+                            shutdown(client, SD_BOTH);
+                            std::lock_guard sendLock(gWebSocketSendMutex);
+                            ++gSessionGeneration;
+                            gWebSocketClient.store(INVALID_SOCKET);
+                            ReleaseActiveInputState();
+                        }
+                    }
+                    shutdown(client, SD_BOTH);
+                    std::lock_guard sendLock(gWebSocketSendMutex);
+                    UnregisterOpenClientSocket(client);
+                    closesocket(client);
+                    PostStatus(L"Client session aborted after an internal error.");
+                }
                 done->store(true);
             }), done});
         }
@@ -3796,6 +3821,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             L"Warning: Windows synthetic pen device creation failed. Finger mouse can still work.");
     }
 
+    RECT initialMapping{};
+    if (GetCurrentMappingRect(initialMapping))
+    {
+        gMappingWidth.store(initialMapping.right - initialMapping.left);
+        gMappingHeight.store(initialMapping.bottom - initialMapping.top);
+    }
     gOutboundThread = std::thread(OutboundMain);
     gServerThread = std::thread(ServerMain);
 
