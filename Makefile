@@ -26,8 +26,8 @@ else
 EXE ?= $(BUILD_DIR)/$(APP_NAME).exe
 endif
 HELPER := powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/Project-Commands.ps1"
-STOP_CMD = $(HELPER) -Action Stop -Executable "$(EXE)" -ExtraExecutables "$(EXTRA_EXECUTABLES)"
-RUN_CMD = $(HELPER) -Action Run -Executable "$(EXE)" -RunArguments "$(ARGS)"
+STOP_CMD = $(HELPER) -Action Stop -Executable "$(EXE)" $(if $(strip $(EXTRA_EXECUTABLES)),-ExtraExecutables "$(EXTRA_EXECUTABLES)")
+RUN_CMD = $(HELPER) -Action Run -Executable "$(EXE)" $(if $(strip $(ARGS)),-RunArguments "$(ARGS)")
 CLEAN_CMD = $(HELPER) -Action Clean -BuildDir "$(BUILD_DIR)"
 INSTALL_CMD ?= $(HELPER) -Action Install -Executable "$(EXE)" -CommandName "$(COMMAND_NAME)" -ProjectName "$(PROJECT_NAME)"
 UNINSTALL_CMD ?= $(HELPER) -Action Uninstall -CommandName "$(COMMAND_NAME)"
