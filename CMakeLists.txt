@@ -52,3 +52,11 @@ target_link_libraries(PencilBridge PRIVATE
 if(MSVC)
     target_compile_options(PencilBridge PRIVATE /W4 /permissive- /EHsc /utf-8)
 endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(PencilBridgeProtocolTests tests/input_protocol.cpp)
+    target_include_directories(PencilBridgeProtocolTests PRIVATE src)
+    target_compile_features(PencilBridgeProtocolTests PRIVATE cxx_std_20)
+    add_test(NAME PencilBridge.input_protocol COMMAND PencilBridgeProtocolTests)
+endif()
