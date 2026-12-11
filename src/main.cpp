@@ -3472,12 +3472,12 @@ void LayoutHost(HWND hwnd)
     RECT client{};
     GetClientRect(hwnd, &client);
     const bool compact = client.bottom < HostDip(505);
-    const auto size = [&](int normal, int small) { return compact ? small : normal; };
-    const int margin = HostDip(size(16, 12)), gap = HostDip(size(8, 6));
+    const auto layoutSize = [compact](int regularValue, int compactValue) { return compact ? compactValue : regularValue; };
+    const int margin = HostDip(layoutSize(16, 12)), gap = HostDip(layoutSize(8, 6));
     const int left = margin;
     const int right = std::max(left + 1, static_cast<int>(client.right) - margin);
     const int width = right - left;
-    int y = HostDip(size(12, 8));
+    int y = HostDip(layoutSize(12, 8));
     auto place = [&](int id, int x, int top, int w, int h) {
         MoveWindow(GetDlgItem(hwnd, id), x, top, std::max(1, w), std::max(1, h), TRUE);
     };
@@ -3485,14 +3485,14 @@ void LayoutHost(HWND hwnd)
         place(id, left, y, width, HostDip(h));
         y += HostDip(h + after);
     };
-    const int row = HostDip(size(32, 28));
-    full(ID_CONNECTION_STATE, size(24, 22), size(3, 2));
+    const int row = HostDip(layoutSize(32, 28));
+    full(ID_CONNECTION_STATE, layoutSize(24, 22), layoutSize(3, 2));
     const int copyWidth = HostDip(124);
     place(ID_URL_EDIT, left, y, width - copyWidth - gap, row);
     place(ID_COPY_ADDRESS, right - copyWidth, y, copyWidth, row);
-    y += row + HostDip(size(4, 3));
-    full(ID_CONNECTION_HINT, size(19, 18), size(12, 8));
-    full(ID_TARGET_HEADING, size(23, 21), size(3, 2));
+    y += row + HostDip(layoutSize(4, 3));
+    full(ID_CONNECTION_HINT, layoutSize(19, 18), layoutSize(12, 8));
+    full(ID_TARGET_HEADING, layoutSize(23, 21), layoutSize(3, 2));
     const int refreshWidth = HostDip(84), focusWidth = HostDip(102);
     const int comboWidth = width - refreshWidth - focusWidth - 2 * gap;
     place(ID_TARGET_COMBO, left, y + HostDip(2), comboWidth, HostDip(300));
@@ -3507,18 +3507,18 @@ void LayoutHost(HWND hwnd)
         place(d, left + 2 * (third + gap), y, width - 2 * (third + gap), row);
     };
     three(ID_SELECT_ZONE_BUTTON, ID_SELECT_SCREEN_RECT_BUTTON, ID_CLEAR_ZONE_BUTTON);
-    y += row + HostDip(size(5, 3));
-    full(ID_MAPPING_STATE, size(21, 20), size(10, 6));
-    full(ID_WHITEBOARD_HEADING, size(23, 21), size(3, 2));
+    y += row + HostDip(layoutSize(5, 3));
+    full(ID_MAPPING_STATE, layoutSize(21, 20), layoutSize(10, 6));
+    full(ID_WHITEBOARD_HEADING, layoutSize(23, 21), layoutSize(3, 2));
     three(ID_WHITEBOARD_TOGGLE, ID_WHITEBOARD_CLIP, ID_WHITEBOARD_CLEAR);
-    y += row + HostDip(size(10, 6));
-    full(ID_CLIPBOARD_HEADING, size(23, 21), size(3, 2));
+    y += row + HostDip(layoutSize(10, 6));
+    full(ID_CLIPBOARD_HEADING, layoutSize(23, 21), layoutSize(3, 2));
     const int sendWidth = HostDip(170);
     place(ID_SEND_CLIPBOARD_BUTTON, left, y, sendWidth, row);
     place(ID_AUTO_CLIPBOARD_CHECK, left + sendWidth + gap, y, width - sendWidth - gap, row);
-    y += row + HostDip(size(4, 3));
-    full(ID_CLIPBOARD_HINT, size(19, 18), size(10, 6));
-    full(ID_ACTIVITY_HEADING, size(23, 21), size(3, 2));
+    y += row + HostDip(layoutSize(4, 3));
+    full(ID_CLIPBOARD_HINT, layoutSize(19, 18), layoutSize(10, 6));
+    full(ID_ACTIVITY_HEADING, layoutSize(23, 21), layoutSize(3, 2));
     place(ID_ACTIVITY_EDIT, left, y, width, std::max(HostDip(42), static_cast<int>(client.bottom) - y - margin));
 }
 
